@@ -17,7 +17,7 @@ if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) {
     Write-Host "Removed scheduled task '$taskName'." -ForegroundColor Green
 }
 
-Get-Process -Name "win-agentd" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process -Name "win-agentd*" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 300
 
 $installDir = "C:\Program Files\WinAgent"

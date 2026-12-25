@@ -25,9 +25,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::io::Write;
 use win_agent_proto::{AgentError, IpcRequest, PROTOCOL_VERSION, ToolExecutionOutput};
+use ::windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use ::windows::Win32::System::Threading::CreateMutexW;
 use ::windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+use ::windows::core::PCWSTR;
 
 struct RotatingLogWriter {
     path: PathBuf,
@@ -96,12 +99,37 @@ fn init_logging() {
         .init();
 }
 
+fn acquire_single_instance_mutex(user_sid: &str) -> Option<HANDLE> {
+    if std::env::var("WIN_AGENT_PIPE")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return Some(HANDLE::default());
+    }
+    let name = format!("Local\\WinAgentDaemon-{user_sid}\0");
+    let wide: Vec<u16> = name.encode_utf16().collect();
+    unsafe {
+        let Ok(h) = CreateMutexW(None, false, PCWSTR(wide.as_ptr())) else {
+            return Some(HANDLE::default());
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(h);
+            return None;
+        }
+        Some(h)
+    }
+}
+
 fn main() {
     enable_per_monitor_dpi_v2();
     init_logging();
 
     let cfg = Arc::new(DaemonConfig::load());
     let guard = SafetyGuard::new(Arc::clone(&cfg));
+    let Some(_instance_mutex) = acquire_single_instance_mutex(&guard.daemon_user_sid) else {
+        tracing::info!("win-agentd is already running for this user session; exiting duplicate instance.");
+        return;
+    };
     let engine = EngineContext::new(guard.clone());
     let repl = ReplManager::start(Arc::clone(&engine));
 
