@@ -1,0 +1,329 @@
+use crate::config::DaemonConfig;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use win_agent_proto::{AgentError, ErrorCode, RectI32, WindowInfo};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUIAccess,
+    TokenUser,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_LCONTROL,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+};
+use windows::core::PWSTR;
+
+#[derive(Clone)]
+pub struct SafetyGuard {
+    pub config: Arc<DaemonConfig>,
+    abort_generation: Arc<AtomicU64>,
+    pub has_ui_access: bool,
+    pub is_daemon_elevated: bool,
+    pub daemon_user_sid: String,
+}
+
+impl SafetyGuard {
+    pub fn new(config: Arc<DaemonConfig>) -> Self {
+        let (has_ui_access, is_daemon_elevated) = query_current_token_flags();
+        let daemon_user_sid = process_user_sid(unsafe { GetCurrentProcess() }).unwrap_or_else(|| "unknown".to_string());
+        Self {
+            config,
+            abort_generation: Arc::new(AtomicU64::new(0)),
+            has_ui_access,
+            is_daemon_elevated,
+            daemon_user_sid,
+        }
+    }
+
+    pub fn current_abort_gen(&self) -> u64 {
+        self.abort_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn trigger_emergency_abort(&self) -> u64 {
+        let next = self.abort_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        release_all_modifiers_and_buttons();
+        tracing::warn!("Emergency abort triggered (generation={next}); released all modifier keys and mouse buttons");
+        next
+    }
+
+    pub fn check_not_aborted(&self, start_gen: u64) -> Result<(), AgentError> {
+        if self.current_abort_gen() != start_gen {
+            Err(AgentError::new(
+                ErrorCode::AbortedByUser,
+                "Operation aborted by user emergency hotkey (Ctrl+Alt+Pause)",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn is_window_denied(&self, process_name: &str, title: &str) -> bool {
+        let proc_lc = process_name.to_ascii_lowercase();
+        if self
+            .config
+            .denied_processes
+            .iter()
+            .any(|p| !p.is_empty() && proc_lc == p.to_ascii_lowercase())
+        {
+            return true;
+        }
+        let title_lc = title.to_ascii_lowercase();
+        if !title_lc.is_empty()
+            && self
+                .config
+                .denied_title_substrings
+                .iter()
+                .any(|sub| !sub.is_empty() && title_lc.contains(&sub.to_ascii_lowercase()))
+        {
+            return true;
+        }
+        false
+    }
+
+    pub fn validate_target_window(&self, win: &WindowInfo) -> Result<(), AgentError> {
+        if win.is_denied || self.is_window_denied(&win.process_name, &win.title) {
+            return Err(AgentError::new(
+                ErrorCode::DeniedSensitiveWindow,
+                format!(
+                    "Blocked interaction with sensitive window '{}' (process '{}') per denylist policy",
+                    win.title, win.process_name
+                ),
+            ));
+        }
+        if win.is_elevated && !self.is_daemon_elevated && !self.has_ui_access {
+            return Err(AgentError::new(
+                ErrorCode::UipiBlocked,
+                format!(
+                    "Target window '{}' (PID {}) is elevated, and win-agentd is running without uiAccess or elevation. Run scripts/install-uiaccess.ps1 elevated once to enable signed uiAccess=true support.",
+                    win.title, win.pid
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub fn redact_rgba_regions(
+    rgba: &mut [u8],
+    img_width: u32,
+    img_height: u32,
+    capture_virtual_rect: RectI32,
+    denied_virtual_rects: &[RectI32],
+) -> usize {
+    if capture_virtual_rect.is_empty() || img_width == 0 || img_height == 0 {
+        return 0;
+    }
+    let scale_x = img_width as f64 / capture_virtual_rect.width() as f64;
+    let scale_y = img_height as f64 / capture_virtual_rect.height() as f64;
+    let mut redacted = 0usize;
+
+    for r in denied_virtual_rects {
+        let inter = capture_virtual_rect.intersect(*r);
+        if inter.is_empty() {
+            continue;
+        }
+        let x0 = (((inter.left - capture_virtual_rect.left) as f64) * scale_x).floor().max(0.0) as u32;
+        let y0 = (((inter.top - capture_virtual_rect.top) as f64) * scale_y).floor().max(0.0) as u32;
+        let x1 = (((inter.right - capture_virtual_rect.left) as f64) * scale_x).ceil().min(img_width as f64) as u32;
+        let y1 = (((inter.bottom - capture_virtual_rect.top) as f64) * scale_y).ceil().min(img_height as f64) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        for y in y0..y1 {
+            let row_start = ((y * img_width + x0) * 4) as usize;
+            let row_end = ((y * img_width + x1) * 4) as usize;
+            if row_end <= rgba.len() {
+                for px in rgba[row_start..row_end].chunks_exact_mut(4) {
+                    px[0] = 16;
+                    px[1] = 16;
+                    px[2] = 20;
+                    px[3] = 255;
+                }
+            }
+        }
+        redacted += 1;
+    }
+    redacted
+}
+
+pub fn release_all_modifiers_and_buttons() {
+    let keys: [VIRTUAL_KEY; 8] = [
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LSHIFT,
+        VK_RSHIFT,
+        VK_LMENU,
+        VK_RMENU,
+        VK_LWIN,
+        VK_RWIN,
+    ];
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(9);
+    for vk in keys {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+    inputs.push(INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    });
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn query_current_token_flags() -> (bool, bool) {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return (false, false);
+        }
+        let mut ui_access: u32 = 0;
+        let mut ret_len: u32 = 0;
+        let _ = GetTokenInformation(
+            token,
+            TokenUIAccess,
+            Some((&mut ui_access as *mut u32).cast()),
+            std::mem::size_of::<u32>() as u32,
+            &mut ret_len,
+        );
+
+        let mut elev = TOKEN_ELEVATION::default();
+        let _ = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        let _ = CloseHandle(token);
+        (ui_access != 0, elev.TokenIsElevated != 0)
+    }
+}
+
+pub fn is_pid_elevated(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return true; // If we cannot even open query-limited info on a user window, treat cautiously
+        };
+        let mut token = HANDLE::default();
+        let elevated = if OpenProcessToken(proc_h, TOKEN_QUERY, &mut token).is_ok() {
+            let mut elev = TOKEN_ELEVATION::default();
+            let mut ret_len = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            ok && elev.TokenIsElevated != 0
+        } else {
+            false
+        };
+        let _ = CloseHandle(proc_h);
+        elevated
+    }
+}
+
+pub fn process_user_sid(process_handle: HANDLE) -> Option<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process_handle, TOKEN_QUERY, &mut token).ok()?;
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        if GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+        .is_err()
+        {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_ptr = PWSTR::null();
+        let out = if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_ptr).is_ok() && !sid_ptr.is_null() {
+            let s = sid_ptr.to_string().ok();
+            let _ = LocalFree(HLOCAL(sid_ptr.0 as *mut _));
+            s
+        } else {
+            None
+        };
+        let _ = CloseHandle(token);
+        out
+    }
+}
+
+pub fn pid_user_sid(pid: u32) -> Option<String> {
+    unsafe {
+        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let sid = process_user_sid(proc_h);
+        let _ = CloseHandle(proc_h);
+        sid
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denylist_matches_default_password_managers_and_redacts_pixels() {
+        let cfg = Arc::new(DaemonConfig::default());
+        let guard = SafetyGuard::new(cfg);
+        assert!(guard.is_window_denied("ProtonPass.exe", "Vault"));
+        assert!(guard.is_window_denied("chrome.exe", "Proton Pass - Google Chrome"));
+        assert!(!guard.is_window_denied("notepad.exe", "Untitled - Notepad"));
+
+        let mut rgba = vec![255u8; 100 * 100 * 4];
+        let count = redact_rgba_regions(
+            &mut rgba,
+            100,
+            100,
+            RectI32::new(0, 0, 1000, 1000),
+            &[RectI32::new(200, 200, 400, 400)],
+        );
+        assert_eq!(count, 1);
+        let inside_idx = ((25 * 100 + 25) * 4) as usize;
+        assert_eq!(rgba[inside_idx], 16);
+        let outside_idx = ((5 * 100 + 5) * 4) as usize;
+        assert_eq!(rgba[outside_idx], 255);
+    }
+}
