@@ -1,8 +1,9 @@
 use crate::events::EventBus;
+use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use win_agent_proto::{AgentError, AppRequest, ErrorCode};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -19,34 +20,85 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::PCWSTR;
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct InstalledApp {
     pub name: String,
     pub app_id: String,
 }
 
+const APPS_MEMORY_TTL: Duration = Duration::from_secs(900);
+const APPS_DISK_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn apps_cache_path() -> Option<PathBuf> {
+    let base = std::env::var("LOCALAPPDATA").ok()?;
+    Some(PathBuf::from(base).join("WinAgent").join("apps_cache.json"))
+}
+
+fn load_apps_disk_cache() -> Option<Vec<InstalledApp>> {
+    let path = apps_cache_path()?;
+    let meta = fs::metadata(&path).ok()?;
+    let modified = meta.modified().ok()?;
+    if modified.elapsed().ok()? > APPS_DISK_TTL {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    let apps: Vec<InstalledApp> = serde_json::from_str(&raw).ok()?;
+    if apps.is_empty() { None } else { Some(apps) }
+}
+
+fn save_apps_disk_cache(apps: &[InstalledApp]) {
+    let Some(path) = apps_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json_str) = serde_json::to_string(apps) {
+        let _ = fs::write(&path, json_str);
+    }
+}
+
 pub struct AppCatalog {
-    cache: RwLock<(Option<Instant>, Vec<InstalledApp>)>,
+    cache: Arc<RwLock<(Option<Instant>, Vec<InstalledApp>)>>,
 }
 
 impl AppCatalog {
     pub fn new() -> Self {
+        let initial = match load_apps_disk_cache() {
+            Some(apps) => (Some(Instant::now()), apps),
+            None => (None, Vec::new()),
+        };
         Self {
-            cache: RwLock::new((None, Vec::new())),
+            cache: Arc::new(RwLock::new(initial)),
         }
+    }
+
+    pub fn warmup(&self) {
+        let cache = Arc::clone(&self.cache);
+        let _ = std::thread::Builder::new()
+            .name("win-agent-apps-warmup".to_string())
+            .spawn(move || {
+                if let Ok(fresh) = enumerate_apps_folder() {
+                    save_apps_disk_cache(&fresh);
+                    if let Ok(mut guard) = cache.write() {
+                        *guard = (Some(Instant::now()), fresh);
+                    }
+                }
+            });
     }
 
     pub fn list(&self, force_refresh: bool) -> Result<Vec<InstalledApp>, AgentError> {
         if !force_refresh {
             if let Ok(guard) = self.cache.read() {
                 if let Some(ts) = guard.0 {
-                    if ts.elapsed() < Duration::from_secs(120) && !guard.1.is_empty() {
+                    if ts.elapsed() < APPS_MEMORY_TTL && !guard.1.is_empty() {
                         return Ok(guard.1.clone());
                     }
                 }
             }
         }
         let fresh = enumerate_apps_folder()?;
+        save_apps_disk_cache(&fresh);
         if let Ok(mut guard) = self.cache.write() {
             *guard = (Some(Instant::now()), fresh.clone());
         }

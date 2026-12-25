@@ -1,5 +1,5 @@
 use win_agent_proto::RectI32;
-use xxhash_rust::xxh3::xxh3_64;
+use xxhash_rust::xxh3::Xxh3;
 
 pub const TILE_SIZE: u32 = 64;
 
@@ -10,6 +10,21 @@ pub struct TileGridHash {
     pub cols: u32,
     pub rows: u32,
     pub hashes: Vec<u64>,
+}
+
+/// Fast sampled signature hashing every 4th scanline via streaming Xxh3 for
+/// low-bandwidth quiescence polling.
+pub fn fast_quiescence_signature(bgra: &[u8], width: u32, height: u32) -> u64 {
+    let stride = width as usize * 4;
+    if width == 0 || height == 0 || bgra.len() < stride * height as usize {
+        return 0;
+    }
+    let mut hasher = Xxh3::new();
+    for y in (0..height as usize).step_by(4) {
+        let off = y * stride;
+        hasher.update(&bgra[off..off + stride]);
+    }
+    hasher.digest()
 }
 
 impl TileGridHash {
@@ -27,7 +42,7 @@ impl TileGridHash {
         let rows = height.div_ceil(TILE_SIZE);
         let stride = width as usize * 4;
         let mut hashes = Vec::with_capacity((cols * rows) as usize);
-        let mut scratch = Vec::with_capacity((TILE_SIZE * TILE_SIZE * 4) as usize);
+        let mut hasher = Xxh3::new();
 
         for ty in 0..rows {
             let y0 = ty * TILE_SIZE;
@@ -36,14 +51,12 @@ impl TileGridHash {
                 let x0 = tx * TILE_SIZE;
                 let x1 = ((tx + 1) * TILE_SIZE).min(width);
                 let row_bytes = ((x1 - x0) * 4) as usize;
-                scratch.clear();
+                hasher.reset();
                 for y in y0..y1 {
                     let off = y as usize * stride + (x0 as usize * 4);
-                    // Mask out unpredictable alpha byte on GDI BitBlt by zeroing every 4th byte copy?
-                    // Both WGC and GDI stay deterministic within same backend; hash raw bytes directly for speed.
-                    scratch.extend_from_slice(&bgra[off..off + row_bytes]);
+                    hasher.update(&bgra[off..off + row_bytes]);
                 }
-                hashes.push(xxh3_64(&scratch));
+                hashes.push(hasher.digest());
             }
         }
 
@@ -123,5 +136,12 @@ mod tests {
         let (changed, dirty) = hash_a.diff(&hash_b, 8);
         assert_eq!(changed, 1);
         assert_eq!(dirty, Some(RectI32::new(120, 56, 200, 136)));
+
+        let sig_a = fast_quiescence_signature(&img_a, w, h);
+        let sig_a2 = fast_quiescence_signature(&img_a, w, h);
+        assert_eq!(sig_a, sig_a2);
+        let mut img_b = img_a.clone();
+        img_b[0] ^= 0xFF; // row 0 is sampled by step_by(4)
+        assert_ne!(sig_a, fast_quiescence_signature(&img_b, w, h));
     }
 }

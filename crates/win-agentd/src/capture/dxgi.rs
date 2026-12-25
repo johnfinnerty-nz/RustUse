@@ -1,5 +1,6 @@
 use crate::capture::gdi::RawBgraFrame;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 use win_agent_proto::RectI32;
@@ -23,7 +24,7 @@ struct ActiveDupl {
     context: ID3D11DeviceContext,
     dupl: IDXGIOutputDuplication,
     staging: Option<(u32, u32, ID3D11Texture2D)>,
-    last_frame: Option<(Vec<u8>, u32, u32)>,
+    last_frame: Option<(Arc<Vec<u8>>, u32, u32)>,
     last_dirty_rects: Vec<RectI32>,
     last_used: Instant,
 }
@@ -190,7 +191,7 @@ fn grab_dupl_frame(
                 if let Some((ref bytes, w, h)) = sess.last_frame {
                     return Ok((
                         RawBgraFrame {
-                            bgra: bytes.clone(),
+                            bgra: Arc::clone(bytes),
                             width: w,
                             height: h,
                             virtual_rect,
@@ -285,12 +286,13 @@ fn grab_dupl_frame(
         let _ = sess.dupl.ReleaseFrame();
 
         let (bgra, w, h) = res_result?;
-        sess.last_frame = Some((bgra.clone(), w, h));
+        let shared_bgra = Arc::new(bgra);
+        sess.last_frame = Some((Arc::clone(&shared_bgra), w, h));
         sess.last_dirty_rects = dirty_rects.clone();
 
         Ok((
             RawBgraFrame {
-                bgra,
+                bgra: shared_bgra,
                 width: w,
                 height: h,
                 virtual_rect,

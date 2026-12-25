@@ -1,6 +1,8 @@
 use crate::config::DaemonConfig;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use win_agent_proto::{AgentError, ErrorCode, RectI32, WindowInfo};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -18,10 +20,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::core::PWSTR;
 
+const PID_CACHE_TTL: Duration = Duration::from_secs(30);
+const HWND_CACHE_TTL: Duration = Duration::from_millis(750);
+
 #[derive(Clone)]
 pub struct SafetyGuard {
     pub config: Arc<DaemonConfig>,
     abort_generation: Arc<AtomicU64>,
+    window_epoch: Arc<AtomicU64>,
+    pid_cache: Arc<Mutex<HashMap<u32, (String, bool, Instant)>>>,
+    hwnd_cache: Arc<Mutex<HashMap<u64, (u64, Instant, Result<(), AgentError>)>>>,
     pub has_ui_access: bool,
     pub is_daemon_elevated: bool,
     pub daemon_user_sid: String,
@@ -34,9 +42,66 @@ impl SafetyGuard {
         Self {
             config,
             abort_generation: Arc::new(AtomicU64::new(0)),
+            window_epoch: Arc::new(AtomicU64::new(1)),
+            pid_cache: Arc::new(Mutex::new(HashMap::with_capacity(64))),
+            hwnd_cache: Arc::new(Mutex::new(HashMap::with_capacity(32))),
             has_ui_access,
             is_daemon_elevated,
             daemon_user_sid,
+        }
+    }
+
+    pub fn current_window_epoch(&self) -> u64 {
+        self.window_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn bump_window_epoch(&self) {
+        self.window_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn lookup_or_insert_pid<F>(&self, pid: u32, resolve_name: F) -> (String, bool)
+    where
+        F: FnOnce(u32) -> String,
+    {
+        if pid == 0 {
+            return (String::new(), false);
+        }
+        if let Ok(guard) = self.pid_cache.lock() {
+            if let Some((name, elev, cached_at)) = guard.get(&pid) {
+                if cached_at.elapsed() < PID_CACHE_TTL {
+                    return (name.clone(), *elev);
+                }
+            }
+        }
+        let name = resolve_name(pid);
+        let elev = is_pid_elevated(pid);
+        if let Ok(mut guard) = self.pid_cache.lock() {
+            if guard.len() >= 512 {
+                guard.clear();
+            }
+            guard.insert(pid, (name.clone(), elev, Instant::now()));
+        }
+        (name, elev)
+    }
+
+    pub fn get_cached_hwnd_validation(&self, hwnd: u64) -> Option<Result<(), AgentError>> {
+        let cur_epoch = self.current_window_epoch();
+        let guard = self.hwnd_cache.lock().ok()?;
+        let (epoch, cached_at, res) = guard.get(&hwnd)?;
+        if *epoch == cur_epoch && cached_at.elapsed() < HWND_CACHE_TTL {
+            Some(res.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn store_hwnd_validation(&self, hwnd: u64, res: Result<(), AgentError>) {
+        let cur_epoch = self.current_window_epoch();
+        if let Ok(mut guard) = self.hwnd_cache.lock() {
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+            guard.insert(hwnd, (cur_epoch, Instant::now(), res));
         }
     }
 
@@ -325,5 +390,28 @@ mod tests {
         assert_eq!(rgba[inside_idx], 16);
         let outside_idx = ((5 * 100 + 5) * 4) as usize;
         assert_eq!(rgba[outside_idx], 255);
+    }
+
+    #[test]
+    fn hwnd_validation_cache_invalidates_on_window_epoch_bump() {
+        let cfg = Arc::new(DaemonConfig::default());
+        let guard = SafetyGuard::new(cfg);
+        let hwnd = 0x12345u64;
+        assert!(guard.get_cached_hwnd_validation(hwnd).is_none());
+
+        guard.store_hwnd_validation(hwnd, Ok(()));
+        assert!(matches!(guard.get_cached_hwnd_validation(hwnd), Some(Ok(()))));
+
+        guard.bump_window_epoch();
+        assert!(guard.get_cached_hwnd_validation(hwnd).is_none());
+
+        guard.store_hwnd_validation(
+            hwnd,
+            Err(AgentError::new(ErrorCode::DeniedSensitiveWindow, "denied")),
+        );
+        assert!(matches!(
+            guard.get_cached_hwnd_validation(hwnd),
+            Some(Err(e)) if e.code == ErrorCode::DeniedSensitiveWindow
+        ));
     }
 }

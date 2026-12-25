@@ -131,6 +131,8 @@ fn main() {
         return;
     };
     let engine = EngineContext::new(guard.clone());
+    engine.capture.warmup();
+    engine.apps.warmup();
     let repl = ReplManager::start(Arc::clone(&engine));
 
     let eng_for_disp = Arc::clone(&engine);

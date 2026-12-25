@@ -67,12 +67,15 @@ impl EventBus {
     }
 
     fn push_event(&self, kind: &'static str, hwnd: HWND) {
+        if matches!(kind, "foreground" | "window_shown" | "title_changed") {
+            self.guard.bump_window_epoch();
+        }
         let mut pid = 0u32;
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
         }
         let title = get_window_title(hwnd);
-        let process_name = query_process_name(pid);
+        let (process_name, _) = self.guard.lookup_or_insert_pid(pid, query_process_name);
         let (lock, cvar) = &*self.inner;
         if let Ok(mut ring) = lock.lock() {
             let seq = ring.next_seq;

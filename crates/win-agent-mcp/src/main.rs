@@ -25,7 +25,9 @@ use windows::core::{PCWSTR, PWSTR};
 const SERVER_INSTRUCTIONS: &str = "WinAgent high-speed Windows computer-use engine. \
 Prefer `observe` (active_window JPEG with frame_id) and collapse multi-step UI sequences into a single `act` batch \
 (with `after: { capture: \"active_window\", wait_settle_ms: 100 }`) or a stateful `run_script` JS call (`desk` + `cdp` APIs) \
-to avoid extra round-trips. Pass coordinates in the returned image's pixel space alongside `frame_id`.";
+to avoid extra round-trips. In `run_script`, prefer `screen.pixel` / `screen.sampleRect` for fast in-script checks instead of extra screenshot turns, \
+`duration_ms: 0` or `input.polyline` for fast drawing/drags, and `clipboard.setImage` / `clipboard(action='set_image')` + `ctrl+v` for instant PNG pasting. \
+Pass coordinates in the returned image's pixel space alongside `frame_id`.";
 
 fn current_user_sid() -> String {
     unsafe {
@@ -266,7 +268,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "steps": {
                         "type": "array",
-                        "description": "Ordered step objects. Supported op values: click, double_click, right_click, middle_click, move, drag, scroll, type, hotkey, key_down, key_up, uia_invoke, uia_set_value, uia_toggle, uia_select, uia_expand, uia_collapse, uia_scroll, uia_focus, focus_window, wait_event, wait_settle, sleep_ms, cdp_attach, cdp_eval, cdp_click, cdp_fill, cdp_navigate, cdp_wait_selector, cdp_ax_tree.",
+                        "description": "Ordered step objects. Supported op values: click, double_click, right_click, middle_click, move, drag (supports duration_ms=0 zero-sleep), polyline (points=[[x,y],...]), scroll, type, hotkey, key_down, key_up, uia_invoke, uia_set_value, uia_toggle, uia_select, uia_expand, uia_collapse, uia_scroll, uia_focus, focus_window, wait_event, wait_settle, sleep_ms, cdp_attach, cdp_eval, cdp_click, cdp_fill, cdp_navigate, cdp_wait_selector, cdp_ax_tree.",
                         "items": {
                             "type": "object",
                             "required": ["op"],
@@ -293,7 +295,8 @@ fn tool_definitions() -> Value {
                                 "duration_ms": { "type": "integer" },
                                 "timeout_ms": { "type": "integer" },
                                 "quiet_ms": { "type": "integer" },
-                                "frame_id": { "type": "string" }
+                                "frame_id": { "type": "string" },
+                                "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } }, "description": "Vertex list [[x, y], ...] for op='polyline'." }
                             }
                         }
                     },
@@ -328,7 +331,7 @@ fn tool_definitions() -> Value {
                     "session_id": { "type": "string", "description": "Persistent REPL session identifier (default: 'default')." },
                     "reset": { "type": "boolean", "description": "Reset the session context before executing (default: false)." },
                     "timeout_ms": { "type": "integer", "description": "Wall-clock execution deadline in ms (default: 15000, max: 60000)." },
-                    "max_actions": { "type": "integer", "description": "Max mutating desktop/CDP actions allowed in this script run (default: 200)." },
+                    "max_actions": { "type": "integer", "description": "Max mutating desktop/CDP actions allowed in this script run (default: 500)." },
                     "return_capture": { "type": "string", "enum": ["none", "active_window", "full", "dirty_crop"], "description": "Optional screenshot attached automatically after script finishes." }
                 }
             }
@@ -381,13 +384,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "clipboard",
-            "description": "Read, write, or clear Unicode clipboard text without polluting Windows Clipboard History.",
+            "description": "Read, write, clear Unicode clipboard text, or set PNG images (CF_DIB + PNG format) without polluting Windows Clipboard History.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": { "type": "string", "enum": ["get", "set", "clear"] },
-                    "text": { "type": "string" }
+                    "action": { "type": "string", "enum": ["get", "set", "set_image", "clear"] },
+                    "text": { "type": "string" },
+                    "image_path": { "type": "string", "description": "Local PNG file path when action='set_image'." },
+                    "image_base64": { "type": "string", "description": "Base64-encoded PNG (optional data URL prefix) when action='set_image'." }
                 }
             }
         }

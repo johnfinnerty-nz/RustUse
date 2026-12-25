@@ -1,9 +1,9 @@
 use crate::clipboard;
 use crate::safety::SafetyGuard;
-use crate::win_ops::{active_window_info, root_window_at_point, virtual_desktop_rect};
+use crate::win_ops::{validate_foreground_fast, validate_point_fast, virtual_desktop_rect};
 use std::thread;
 use std::time::Duration;
-use win_agent_proto::{AgentError, ErrorCode, PointI32, virtual_point_to_sendinput_norm};
+use win_agent_proto::{AgentError, ErrorCode, PointI32, RectI32, virtual_point_to_sendinput_norm};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC_EX,
@@ -35,21 +35,19 @@ fn send_inputs(inputs: &[INPUT]) -> Result<(), AgentError> {
 }
 
 fn validate_point_target(pt: PointI32, guard: &SafetyGuard) -> Result<(), AgentError> {
-    if let Some(win) = root_window_at_point(pt, guard) {
-        guard.validate_target_window(&win)?;
-    }
-    Ok(())
+    validate_point_fast(pt, guard)
 }
 
 fn validate_foreground_target(guard: &SafetyGuard) -> Result<(), AgentError> {
-    if let Some(win) = active_window_info(guard) {
-        guard.validate_target_window(&win)?;
-    }
-    Ok(())
+    validate_foreground_fast(guard)
 }
 
-fn make_mouse_abs(pt: PointI32, extra_flags: MOUSE_EVENT_FLAGS, mouse_data: i32) -> INPUT {
-    let vdesk = virtual_desktop_rect();
+fn make_mouse_abs_on(
+    pt: PointI32,
+    vdesk: RectI32,
+    extra_flags: MOUSE_EVENT_FLAGS,
+    mouse_data: i32,
+) -> INPUT {
     let (dx, dy) = virtual_point_to_sendinput_norm(pt, vdesk);
     INPUT {
         r#type: INPUT_MOUSE,
@@ -83,7 +81,8 @@ fn button_flags(button: &str) -> Result<(MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS), 
 
 pub fn move_cursor(pt: PointI32, guard: &SafetyGuard) -> Result<(), AgentError> {
     validate_point_target(pt, guard)?;
-    send_inputs(&[make_mouse_abs(pt, MOUSE_EVENT_FLAGS(0), 0)])
+    let vdesk = virtual_desktop_rect();
+    send_inputs(&[make_mouse_abs_on(pt, vdesk, MOUSE_EVENT_FLAGS(0), 0)])
 }
 
 pub fn click_at(
@@ -93,12 +92,16 @@ pub fn click_at(
     guard: &SafetyGuard,
 ) -> Result<(), AgentError> {
     validate_point_target(pt, guard)?;
+    let vdesk = virtual_desktop_rect();
     if clicks == 0 {
-        return send_inputs(&[make_mouse_abs(pt, MOUSE_EVENT_FLAGS(0), 0)]);
+        return send_inputs(&[make_mouse_abs_on(pt, vdesk, MOUSE_EVENT_FLAGS(0), 0)]);
     }
     let (down, up) = button_flags(button)?;
     for i in 0..clicks {
-        let batch = [make_mouse_abs(pt, down, 0), make_mouse_abs(pt, up, 0)];
+        let batch = [
+            make_mouse_abs_on(pt, vdesk, down, 0),
+            make_mouse_abs_on(pt, vdesk, up, 0),
+        ];
         send_inputs(&batch)?;
         if i + 1 < clicks {
             thread::sleep(Duration::from_millis(12));
@@ -118,19 +121,49 @@ pub fn drag_between(
     validate_point_target(from, guard)?;
     validate_point_target(to, guard)?;
     let (down, up) = button_flags(button)?;
+    let vdesk = virtual_desktop_rect();
 
     send_inputs(&[
-        make_mouse_abs(from, MOUSE_EVENT_FLAGS(0), 0),
-        make_mouse_abs(from, down, 0),
+        make_mouse_abs_on(from, vdesk, MOUSE_EVENT_FLAGS(0), 0),
+        make_mouse_abs_on(from, vdesk, down, 0),
     ])?;
 
-    let dur = duration_ms.clamp(16, 5_000);
-    let steps = ((dur / 10).clamp(3, 120)) as i32;
+    if duration_ms == 0 {
+        // Zero-sleep fast drag: emit interpolated moves in one atomic SendInput call
+        // with thread yields so the target app observes down -> move -> up cleanly.
+        thread::yield_now();
+        let moves = [
+            PointI32 {
+                x: from.x + (to.x - from.x) / 4,
+                y: from.y + (to.y - from.y) / 4,
+            },
+            PointI32 {
+                x: from.x + (to.x - from.x) / 2,
+                y: from.y + (to.y - from.y) / 2,
+            },
+            PointI32 {
+                x: from.x + ((to.x - from.x) * 3) / 4,
+                y: from.y + ((to.y - from.y) * 3) / 4,
+            },
+            to,
+        ];
+        let batch: Vec<INPUT> = moves
+            .into_iter()
+            .map(|p| make_mouse_abs_on(p, vdesk, MOUSE_EVENT_FLAGS(0), 0))
+            .collect();
+        send_inputs(&batch)?;
+        thread::yield_now();
+        return send_inputs(&[make_mouse_abs_on(to, vdesk, up, 0)]);
+    }
+
+    let dur = duration_ms.clamp(1, 5_000);
+    // Windows Sleep quantum is ~15.6 ms, so size steps at 16 ms intervals.
+    let steps = ((dur / 16).clamp(1, 120)) as i32;
     let step_sleep = Duration::from_millis((dur / steps as u64).max(1));
 
     for i in 1..=steps {
         if let Err(e) = guard.check_not_aborted(abort_gen) {
-            let _ = send_inputs(&[make_mouse_abs(to, up, 0)]);
+            let _ = send_inputs(&[make_mouse_abs_on(to, vdesk, up, 0)]);
             return Err(e);
         }
         let t = i as f64 / steps as f64;
@@ -138,11 +171,70 @@ pub fn drag_between(
             x: from.x + ((to.x - from.x) as f64 * t).round() as i32,
             y: from.y + ((to.y - from.y) as f64 * t).round() as i32,
         };
-        send_inputs(&[make_mouse_abs(cur, MOUSE_EVENT_FLAGS(0), 0)])?;
+        send_inputs(&[make_mouse_abs_on(cur, vdesk, MOUSE_EVENT_FLAGS(0), 0)])?;
         thread::sleep(step_sleep);
     }
 
-    send_inputs(&[make_mouse_abs(to, up, 0)])
+    send_inputs(&[make_mouse_abs_on(to, vdesk, up, 0)])
+}
+
+pub fn polyline_stroke(
+    points: &[PointI32],
+    button: &str,
+    duration_ms: u64,
+    abort_gen: u64,
+    guard: &SafetyGuard,
+) -> Result<(), AgentError> {
+    if points.len() < 2 {
+        return Err(AgentError::new(
+            ErrorCode::InvalidArgument,
+            "polyline requires at least 2 points",
+        ));
+    }
+    let first = points[0];
+    let mid = points[points.len() / 2];
+    let last = points[points.len() - 1];
+    validate_point_target(first, guard)?;
+    validate_point_target(mid, guard)?;
+    validate_point_target(last, guard)?;
+
+    let (down, up) = button_flags(button)?;
+    let vdesk = virtual_desktop_rect();
+
+    send_inputs(&[
+        make_mouse_abs_on(first, vdesk, MOUSE_EVENT_FLAGS(0), 0),
+        make_mouse_abs_on(first, vdesk, down, 0),
+    ])?;
+
+    let tail = &points[1..];
+    if duration_ms == 0 {
+        for chunk in tail.chunks(32) {
+            if let Err(e) = guard.check_not_aborted(abort_gen) {
+                let _ = send_inputs(&[make_mouse_abs_on(last, vdesk, up, 0)]);
+                return Err(e);
+            }
+            thread::yield_now();
+            let batch: Vec<INPUT> = chunk
+                .iter()
+                .map(|&p| make_mouse_abs_on(p, vdesk, MOUSE_EVENT_FLAGS(0), 0))
+                .collect();
+            send_inputs(&batch)?;
+        }
+        thread::yield_now();
+        return send_inputs(&[make_mouse_abs_on(last, vdesk, up, 0)]);
+    }
+
+    let dur = duration_ms.clamp(1, 10_000);
+    let per_pt_ms = (dur / tail.len().max(1) as u64).max(1);
+    for &p in tail {
+        if let Err(e) = guard.check_not_aborted(abort_gen) {
+            let _ = send_inputs(&[make_mouse_abs_on(last, vdesk, up, 0)]);
+            return Err(e);
+        }
+        send_inputs(&[make_mouse_abs_on(p, vdesk, MOUSE_EVENT_FLAGS(0), 0)])?;
+        thread::sleep(Duration::from_millis(per_pt_ms));
+    }
+    send_inputs(&[make_mouse_abs_on(last, vdesk, up, 0)])
 }
 
 pub fn scroll_at(

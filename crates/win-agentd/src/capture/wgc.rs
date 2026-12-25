@@ -49,7 +49,7 @@ struct ActiveWgcSession {
     pool_size: SizeInt32,
     staging: Option<(u32, u32, ID3D11Texture2D)>,
     arrived_signal: Arc<(Mutex<u64>, Condvar)>,
-    last_frame: Option<(Vec<u8>, u32, u32)>,
+    last_frame: Option<(Arc<Vec<u8>>, u32, u32)>,
     last_used: Instant,
 }
 
@@ -60,6 +60,11 @@ impl Drop for ActiveWgcSession {
     }
 }
 
+enum WgcCommand {
+    Warmup,
+    Capture(WgcRequest),
+}
+
 struct WgcRequest {
     target: WgcTarget,
     virtual_rect: RectI32,
@@ -68,12 +73,12 @@ struct WgcRequest {
 
 #[derive(Clone)]
 pub struct WgcCaptureManager {
-    tx: Sender<WgcRequest>,
+    tx: Sender<WgcCommand>,
 }
 
 impl WgcCaptureManager {
     pub fn new(idle_release_secs: u64) -> Self {
-        let (tx, rx) = mpsc::channel::<WgcRequest>();
+        let (tx, rx) = mpsc::channel::<WgcCommand>();
         let ttl = Duration::from_secs(idle_release_secs.max(3));
 
         std::thread::Builder::new()
@@ -84,6 +89,10 @@ impl WgcCaptureManager {
         Self { tx }
     }
 
+    pub fn warmup(&self) {
+        let _ = self.tx.send(WgcCommand::Warmup);
+    }
+
     pub fn capture_target(
         &self,
         target: WgcTarget,
@@ -91,11 +100,11 @@ impl WgcCaptureManager {
     ) -> Result<RawBgraFrame, String> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
-            .send(WgcRequest {
+            .send(WgcCommand::Capture(WgcRequest {
                 target,
                 virtual_rect,
                 reply: reply_tx,
-            })
+            }))
             .map_err(|_| "WGC worker channel closed".to_string())?;
         reply_rx
             .recv()
@@ -103,7 +112,7 @@ impl WgcCaptureManager {
     }
 }
 
-fn run_wgc_worker(rx: mpsc::Receiver<WgcRequest>, ttl: Duration) {
+fn run_wgc_worker(rx: mpsc::Receiver<WgcCommand>, ttl: Duration) {
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
@@ -113,7 +122,18 @@ fn run_wgc_worker(rx: mpsc::Receiver<WgcRequest>, ttl: Duration) {
 
     loop {
         match rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(req) => {
+            Ok(WgcCommand::Warmup) => {
+                if shared_d3d.is_none() {
+                    if let Ok((d3d_device, d3d_context, winrt_device)) = create_d3d11_devices() {
+                        shared_d3d = Some(SharedD3d {
+                            d3d_device,
+                            d3d_context,
+                            winrt_device,
+                        });
+                    }
+                }
+            }
+            Ok(WgcCommand::Capture(req)) => {
                 if shared_d3d.is_none() {
                     match create_d3d11_devices() {
                         Ok((d3d_device, d3d_context, winrt_device)) => {
@@ -291,13 +311,15 @@ fn grab_latest_from_session(
 ) -> Result<RawBgraFrame, String> {
     let mut latest = None;
     while let Ok(f) = sess.pool.TryGetNextFrame() {
-        latest = Some(f);
+        if let Some(prev) = latest.replace(f) {
+            let _ = prev.Close();
+        }
     }
 
     if latest.is_none() {
         if let Some((ref bytes, w, h)) = sess.last_frame {
             return Ok(RawBgraFrame {
-                bgra: bytes.clone(),
+                bgra: Arc::clone(bytes),
                 width: w,
                 height: h,
                 virtual_rect,
@@ -413,10 +435,11 @@ fn grab_latest_from_session(
     }
 
     let _ = frame.Close();
-    sess.last_frame = Some((bgra.clone(), copy_w, copy_h));
+    let shared_bgra = Arc::new(bgra);
+    sess.last_frame = Some((Arc::clone(&shared_bgra), copy_w, copy_h));
 
     Ok(RawBgraFrame {
-        bgra,
+        bgra: shared_bgra,
         width: copy_w,
         height: copy_h,
         virtual_rect,

@@ -1,4 +1,5 @@
 use crate::executor::EngineContext;
+use crate::input;
 use crate::win_ops;
 use rquickjs::{Context, Function, Runtime};
 use serde_json::{Value, json};
@@ -9,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use win_agent_proto::{
     ActStep, AgentError, AppRequest, ClipboardRequest, CoordSpace, ErrorCode, ImagePayload,
-    ObserveRequest, RunScriptRequest, ToolExecutionOutput, WaitRequest, WindowRequest,
+    ObserveRequest, PointI32, RectI32, RunScriptRequest, ToolExecutionOutput, WaitRequest,
+    WindowRequest,
 };
 
 const JS_SDK_PRELUDE: &str = r#"
@@ -23,6 +25,18 @@ const JS_SDK_PRELUDE: &str = r#"
       throw err;
     }
     return parsed.data;
+  }
+
+  function unwrapFast(errStr) {
+    if (!errStr) return { ok: true };
+    const parsed = JSON.parse(errStr);
+    const err = new Error(parsed.message || "WinAgent host error");
+    err.code = parsed.code || "INTERNAL_ERROR";
+    throw err;
+  }
+
+  function isVirtualOpts(opts) {
+    return !opts || (!opts.frame_id && (!opts.coord_space || opts.coord_space === "virtual"));
   }
 
   g.console = {
@@ -40,7 +54,9 @@ const JS_SDK_PRELUDE: &str = r#"
   g.screen = {
     capture: (opts = {}) => callHost("observe", Object.assign({ vision: true, uia: false, windows: false }, opts)),
     observe: (opts = {}) => callHost("observe", opts),
-    cursor: () => callHost("cursor", {})
+    cursor: () => callHost("cursor", {}),
+    pixel: (x, y, opts = {}) => callHost("pixel", Object.assign({ x, y }, opts)),
+    sampleRect: (rect, opts = {}) => callHost("sample_rect", Object.assign({ rect }, opts))
   };
 
   g.win = {
@@ -79,15 +95,27 @@ const JS_SDK_PRELUDE: &str = r#"
   };
 
   g.input = {
-    click: (x, y, opts = {}) => callHost("step", Object.assign({ op: "click", x, y }, opts)),
-    doubleClick: (x, y, opts = {}) => callHost("step", Object.assign({ op: "double_click", x, y }, opts)),
-    rightClick: (x, y, opts = {}) => callHost("step", Object.assign({ op: "right_click", x, y }, opts)),
-    move: (x, y, opts = {}) => callHost("step", Object.assign({ op: "move", x, y }, opts)),
-    drag: (x, y, to_x, to_y, opts = {}) => callHost("step", Object.assign({ op: "drag", x, y, to_x, to_y }, opts)),
+    click: (x, y, opts = {}) => isVirtualOpts(opts)
+      ? unwrapFast(g.__winagent_fast_click(x, y, opts.button || "left", 1))
+      : callHost("step", Object.assign({ op: "click", x, y }, opts)),
+    doubleClick: (x, y, opts = {}) => isVirtualOpts(opts)
+      ? unwrapFast(g.__winagent_fast_click(x, y, opts.button || "left", 2))
+      : callHost("step", Object.assign({ op: "double_click", x, y }, opts)),
+    rightClick: (x, y, opts = {}) => isVirtualOpts(opts)
+      ? unwrapFast(g.__winagent_fast_click(x, y, "right", 1))
+      : callHost("step", Object.assign({ op: "right_click", x, y }, opts)),
+    move: (x, y, opts = {}) => isVirtualOpts(opts)
+      ? unwrapFast(g.__winagent_fast_move(x, y))
+      : callHost("step", Object.assign({ op: "move", x, y }, opts)),
+    drag: (x, y, to_x, to_y, opts = {}) => isVirtualOpts(opts)
+      ? unwrapFast(g.__winagent_fast_drag(x, y, to_x, to_y, opts.button || "left", opts.duration_ms === undefined ? 16 : opts.duration_ms))
+      : callHost("step", Object.assign({ op: "drag", x, y, to_x, to_y }, opts)),
+    polyline: (points, opts = {}) => callHost("step", Object.assign({ op: "polyline", points }, opts)),
+    batch: (steps, opts = {}) => callHost("batch", Object.assign({ steps }, opts)),
     scroll: (delta_y = -3, opts = {}) => callHost("step", Object.assign({ op: "scroll", delta_y }, opts)),
     type: (text, opts = {}) => callHost("step", Object.assign({ op: "type", text: String(text) }, opts)),
     hotkey: (keys) => callHost("step", { op: "hotkey", keys: String(keys) }),
-    sleep: (duration_ms) => callHost("step", { op: "sleep_ms", duration_ms })
+    sleep: (duration_ms) => unwrapFast(g.__winagent_fast_sleep(duration_ms === undefined ? 0 : duration_ms))
   };
 
   g.wait = {
@@ -107,6 +135,18 @@ const JS_SDK_PRELUDE: &str = r#"
   g.clipboard = {
     get: () => callHost("clipboard", { action: "get" }).text,
     set: (text) => callHost("clipboard", { action: "set", text: String(text) }),
+    setImage: (src) => {
+      const s = String(src || "");
+      const looksLikeBase64 = s.startsWith("data:image/") || (s.length > 260 && !s.includes("\\") && !s.includes("/"));
+      return looksLikeBase64
+        ? callHost("clipboard", { action: "set_image", image_base64: s })
+        : callHost("clipboard", { action: "set_image", image_path: s });
+    },
+    pasteImage: (src) => {
+      const info = g.clipboard.setImage(src);
+      g.input.hotkey("ctrl+v");
+      return info;
+    },
     clear: () => callHost("clipboard", { action: "clear" })
   };
 
@@ -230,12 +270,133 @@ fn create_sandboxed_session(engine: Arc<EngineContext>) -> Result<JsSession, Age
             .set("__winagent_host_call", host_fn)
             .map_err(|e| AgentError::new(ErrorCode::InternalError, format!("QuickJS set host_call failed: {e}")))?;
 
+        let st_click = Arc::clone(&run_state);
+        let eng_click = Arc::clone(&engine);
+        let fast_click = Function::new(
+            qctx.clone(),
+            move |x: f64, y: f64, button: String, clicks: u32| -> String {
+                let res = begin_fast_action(&eng_click, &st_click, 1).and_then(|_| {
+                    let pt = PointI32 {
+                        x: x.round() as i32,
+                        y: y.round() as i32,
+                    };
+                    input::click_at(pt, &button, clicks, &eng_click.guard)
+                });
+                encode_fast_err(res)
+            },
+        )
+        .map_err(|e| AgentError::new(ErrorCode::InternalError, format!("QuickJS fast_click failed: {e}")))?;
+        globals
+            .set("__winagent_fast_click", fast_click)
+            .map_err(|e| AgentError::new(ErrorCode::InternalError, format!("QuickJS set fast_click failed: {e}")))?;
+
+        let st_move = Arc::clone(&run_state);
+        let eng_move = Arc::clone(&engine);
+        let fast_move = Function::new(qctx.clone(), move |x: f64, y: f64| -> String {
+            let res = begin_fast_action(&eng_move, &st_move, 1).and_then(|_| {
+                let pt = PointI32 {
+                    x: x.round() as i32,
+                    y: y.round() as i32,
+                };
+                input::move_cursor(pt, &eng_move.guard)
+            });
+            encode_fast_err(res)
+        })
+        .map_err(|e| AgentError::new(ErrorCode::InternalError, format!("QuickJS fast_move failed: {e}")))?;
+        globals
+            .set("__winagent_fast_move", fast_move)
+            .map_err(|e| AgentError::new(ErrorCode::InternalError, format!("QuickJS set fast_move failed: {e}")))?;
+
+        let st_drag = Arc::clone(&run_state);
+        let eng_drag = Arc::clone(&engine);
+        let fast_drag = Function::new(
+            qctx.clone(),
+            move |x1: f64, y1: f64, x2: f64, y2: f64, button: String, duration_ms: f64| -> String {
+                let res = begin_fast_action(&eng_drag, &st_drag, 1).and_then(|abort_gen| {
+                    let from = PointI32 {
+                        x: x1.round() as i32,
+                        y: y1.round() as i32,
+                    };
+                    let to = PointI32 {
+                        x: x2.round() as i32,
+                        y: y2.round() as i32,
+                    };
+                    let dur = duration_ms.max(0.0).round() as u64;
+                    input::drag_between(from, to, &button, dur, abort_gen, &eng_drag.guard)
+                });
+                encode_fast_err(res)
+            },
+        )
+        .map_err(|e| AgentError::new(ErrorCode::InternalError, format!("QuickJS fast_drag failed: {e}")))?;
+        globals
+            .set("__winagent_fast_drag", fast_drag)
+            .map_err(|e| AgentError::new(ErrorCode::InternalError, format!("QuickJS set fast_drag failed: {e}")))?;
+
+        let st_sleep = Arc::clone(&run_state);
+        let eng_sleep = Arc::clone(&engine);
+        let fast_sleep = Function::new(qctx.clone(), move |duration_ms: f64| -> String {
+            let res = begin_fast_action(&eng_sleep, &st_sleep, 0).and_then(|abort_gen| {
+                let ms = (duration_ms.max(0.0).round() as u64).min(10_000);
+                let end = Instant::now() + Duration::from_millis(ms);
+                while Instant::now() < end {
+                    eng_sleep.guard.check_not_aborted(abort_gen)?;
+                    let rem = (end - Instant::now()).min(Duration::from_millis(25));
+                    std::thread::sleep(rem);
+                }
+                Ok(())
+            });
+            encode_fast_err(res)
+        })
+        .map_err(|e| AgentError::new(ErrorCode::InternalError, format!("QuickJS fast_sleep failed: {e}")))?;
+        globals
+            .set("__winagent_fast_sleep", fast_sleep)
+            .map_err(|e| AgentError::new(ErrorCode::InternalError, format!("QuickJS set fast_sleep failed: {e}")))?;
+
         qctx.eval::<(), _>(JS_SDK_PRELUDE)
             .map_err(|e| AgentError::new(ErrorCode::InternalError, format!("QuickJS prelude eval failed: {e}")))?;
         Ok(())
     })?;
 
     Ok(JsSession { rt, ctx, run_state })
+}
+
+fn begin_fast_action(
+    engine: &EngineContext,
+    run_state: &Arc<Mutex<ActiveRunState>>,
+    cost: u32,
+) -> Result<u64, AgentError> {
+    let mut st = run_state
+        .lock()
+        .map_err(|_| AgentError::new(ErrorCode::InternalError, "REPL state poisoned"))?;
+    if let Err(aborted) = engine.guard.check_not_aborted(st.abort_gen) {
+        st.fatal_error = Some(aborted.clone());
+        return Err(aborted);
+    }
+    if Instant::now() >= st.deadline {
+        let err = AgentError::new(ErrorCode::Timeout, "Script execution deadline exceeded");
+        st.fatal_error = Some(err.clone());
+        return Err(err);
+    }
+    if cost > 0 {
+        if st.actions_used + cost > st.max_actions {
+            let err = AgentError::new(
+                ErrorCode::InvalidArgument,
+                format!("Script exceeded max_actions budget ({})", st.max_actions),
+            );
+            st.fatal_error = Some(err.clone());
+            return Err(err);
+        }
+        st.actions_used += cost;
+    }
+    Ok(st.abort_gen)
+}
+
+fn encode_fast_err(res: Result<(), AgentError>) -> String {
+    match res {
+        Ok(()) => String::new(),
+        Err(e) => serde_json::to_string(&e)
+            .unwrap_or_else(|_| r#"{"code":"INTERNAL_ERROR","message":"fast action failed"}"#.to_string()),
+    }
 }
 
 fn dispatch_js_host_call(
@@ -340,6 +501,78 @@ fn dispatch_js_host_call(
         "step" => serde_json::from_value::<ActStep>(args_val)
             .map_err(|e| AgentError::new(ErrorCode::InvalidArgument, format!("step args: {e}")))
             .and_then(|step| engine.execute_single_step(&step, None, CoordSpace::Auto, abort_gen)),
+        "batch" => {
+            let raw_steps = args_val.get("steps").cloned().unwrap_or(Value::Null);
+            let steps: Vec<ActStep> = match serde_json::from_value(raw_steps) {
+                Ok(s) => s,
+                Err(e) => {
+                    return json!({ "ok": false, "error": { "code": "INVALID_ARGUMENT", "message": format!("batch steps: {e}") } });
+                }
+            };
+            let fid = args_val.get("frame_id").and_then(Value::as_str);
+            let space = args_val
+                .get("coord_space")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<CoordSpace>(v).ok())
+                .unwrap_or(CoordSpace::Auto);
+            let extra_cost = steps.len().saturating_sub(1) as u32;
+            if extra_cost > 0 {
+                let Ok(mut st) = run_state.lock() else {
+                    return json!({ "ok": false, "error": { "code": "INTERNAL_ERROR", "message": "REPL state poisoned" } });
+                };
+                if st.actions_used + extra_cost > st.max_actions {
+                    let err = AgentError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("Script exceeded max_actions budget ({})", st.max_actions),
+                    );
+                    st.fatal_error = Some(err.clone());
+                    return json!({ "ok": false, "error": err });
+                }
+                st.actions_used += extra_cost;
+            }
+            let mut batch_res: Result<Value, AgentError> = Ok(json!({ "ok": true, "steps_executed": 0 }));
+            let mut count = 0usize;
+            for step in &steps {
+                if let Err(err) = engine.execute_single_step(step, fid, space, abort_gen) {
+                    batch_res = Err(err);
+                    break;
+                }
+                count += 1;
+            }
+            if batch_res.is_ok() {
+                batch_res = Ok(json!({ "ok": true, "steps_executed": count }));
+            }
+            batch_res
+        }
+        "pixel" => {
+            let x = args_val.get("x").and_then(Value::as_f64);
+            let y = args_val.get("y").and_then(Value::as_f64);
+            let (Some(x), Some(y)) = (x, y) else {
+                return json!({ "ok": false, "error": { "code": "INVALID_ARGUMENT", "message": "pixel requires numeric x and y" } });
+            };
+            let fid = args_val.get("frame_id").and_then(Value::as_str);
+            let space = args_val
+                .get("coord_space")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<CoordSpace>(v).ok())
+                .unwrap_or(CoordSpace::Auto);
+            engine
+                .capture
+                .resolve_point(x, y, fid, space)
+                .and_then(|pt| engine.capture.sample_pixel(pt))
+        }
+        "sample_rect" => {
+            let rect_val = args_val.get("rect").cloned().unwrap_or(Value::Null);
+            let arr: [i32; 4] = match serde_json::from_value(rect_val) {
+                Ok(a) => a,
+                Err(e) => {
+                    return json!({ "ok": false, "error": { "code": "INVALID_ARGUMENT", "message": format!("sample_rect requires [left, top, right, bottom]: {e}") } });
+                }
+            };
+            engine
+                .capture
+                .sample_rect_stats(RectI32::from_array(arr))
+        }
         "wait" => serde_json::from_value::<WaitRequest>(args_val)
             .map_err(|e| AgentError::new(ErrorCode::InvalidArgument, format!("wait args: {e}")))
             .and_then(|wreq| engine.handle_wait(&wreq, abort_gen)),
@@ -619,5 +852,28 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::Timeout);
         assert!(t0.elapsed() < Duration::from_millis(1000));
+
+        // 4. Verify new fast-path and helper bindings are wired in JS SDK
+        let out3 = repl
+            .execute(RunScriptRequest {
+                code: "return { hasPixel: typeof screen.pixel === 'function', hasSampleRect: typeof screen.sampleRect === 'function', hasPolyline: typeof input.polyline === 'function', hasBatch: typeof input.batch === 'function', hasSetImage: typeof clipboard.setImage === 'function', hasPasteImage: typeof clipboard.pasteImage === 'function', hasFastMove: typeof globalThis.__winagent_fast_move === 'function' };".to_string(),
+                session_id: "s1".to_string(),
+                reset: false,
+                timeout_ms: 2_000,
+                max_actions: 50,
+                return_capture: None,
+            })
+            .unwrap();
+        for key in [
+            "hasPixel",
+            "hasSampleRect",
+            "hasPolyline",
+            "hasBatch",
+            "hasSetImage",
+            "hasPasteImage",
+            "hasFastMove",
+        ] {
+            assert_eq!(out3.summary_json["result"][key], json!(true), "missing {key}");
+        }
     }
 }

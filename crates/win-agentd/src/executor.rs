@@ -286,8 +286,25 @@ impl EngineContext {
             }
             "uia_match" => {
                 let deadline = Instant::now() + timeout;
+                let mut target_info = win_ops::resolve_target_window(
+                    None,
+                    req.window_title.as_deref(),
+                    &self.guard,
+                )
+                .ok()
+                .map(|w| (w.hwnd, w.pid));
+
                 loop {
                     self.guard.check_not_aborted(abort_gen)?;
+                    if target_info.is_none() {
+                        target_info = win_ops::resolve_target_window(
+                            None,
+                            req.window_title.as_deref(),
+                            &self.guard,
+                        )
+                        .ok()
+                        .map(|w| (w.hwnd, w.pid));
+                    }
                     if let Ok(Some(found)) = self.uia.find_matching_element(
                         req.window_title.as_deref(),
                         req.match_text.clone(),
@@ -307,8 +324,19 @@ impl EngineContext {
                         ));
                     }
                     let seq = self.events.current_seq();
+                    let min_poll = Duration::from_millis(35).min(deadline - Instant::now());
+                    thread::sleep(min_poll);
+                    if Instant::now() >= deadline {
+                        continue;
+                    }
                     let rem = (deadline - Instant::now()).min(Duration::from_millis(80));
-                    let _ = self.events.wait_for_predicate(seq, rem, abort_gen, |_| true);
+                    let filter_hwnd = target_info.map(|(h, _)| h);
+                    let filter_pid = target_info.map(|(_, p)| p);
+                    let _ = self.events.wait_for_predicate(seq, rem, abort_gen, |ev| {
+                        matches!(ev.kind, "foreground" | "window_shown")
+                            || filter_hwnd == Some(ev.hwnd)
+                            || (filter_pid.is_some() && filter_pid == Some(ev.pid))
+                    });
                 }
             }
             "cdp_selector" => {
@@ -380,10 +408,26 @@ impl EngineContext {
                 let to = resolve_xy(step.to_x, step.to_y)?.ok_or_else(|| {
                     AgentError::new(ErrorCode::InvalidArgument, "drag requires to_x and to_y")
                 })?;
-                let dur = step.duration_ms.unwrap_or(120);
+                let dur = step.duration_ms.unwrap_or(16);
                 let btn = step.button.as_deref().unwrap_or("left");
                 input::drag_between(from, to, btn, dur, abort_gen, &self.guard)?;
                 Ok(json!({ "from": from, "to": to, "duration_ms": dur }))
+            }
+            "polyline" => {
+                if step.points.len() < 2 {
+                    return Err(AgentError::new(
+                        ErrorCode::InvalidArgument,
+                        "polyline requires points array with at least 2 [x, y] entries",
+                    ));
+                }
+                let mut resolved = Vec::with_capacity(step.points.len());
+                for &[px, py] in &step.points {
+                    resolved.push(self.capture.resolve_point(px, py, fid, space)?);
+                }
+                let dur = step.duration_ms.unwrap_or(0);
+                let btn = step.button.as_deref().unwrap_or("left");
+                input::polyline_stroke(&resolved, btn, dur, abort_gen, &self.guard)?;
+                Ok(json!({ "points": resolved.len(), "duration_ms": dur }))
             }
             "scroll" => {
                 let pt = resolve_xy(step.x, step.y)?;

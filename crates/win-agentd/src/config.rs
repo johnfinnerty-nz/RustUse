@@ -22,7 +22,7 @@ impl Default for DaemonConfig {
         Self {
             default_max_edge: 1280,
             default_jpeg_quality: 80,
-            capture_idle_release_secs: 10,
+            capture_idle_release_secs: 90,
             max_script_timeout_ms: 60_000,
             max_script_actions: 1_000,
             max_batch_steps: 200,

@@ -9,7 +9,12 @@ import sys
 import time
 from pathlib import Path
 
-from compare_vs_windows_mcp import McpStdioClient, count_conhost_windows, resolve_win_agent_mcp
+from compare_vs_windows_mcp import (
+    McpStdioClient,
+    count_conhost_windows,
+    resolve_win_agent_mcp,
+    start_isolated_daemon,
+)
 
 WIN32_GUI_HELPER = r'''
 import ctypes
@@ -99,10 +104,7 @@ while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
 
 def main() -> int:
     mcp_exe = resolve_win_agent_mcp()
-    daemon_exe = mcp_exe.parent / "win-agentd.exe"
-    env_extra = {}
-    if daemon_exe.is_file() and not Path(r"C:\Program Files\WinAgent\win-agentd.exe").is_file():
-        env_extra["WIN_AGENTD_PATH"] = str(daemon_exe)
+    env_extra, daemon_proc = start_isolated_daemon(mcp_exe, "e2e")
 
     client = McpStdioClient(mcp_exe, env_extra)
     client.request(
@@ -274,7 +276,7 @@ def main() -> int:
         print(f"[PASS] Zero conhost.exe popup windows ({conhost_before} -> {conhost_after})")
         return 0
     finally:
-        for p in (gui_proc, denied_proc):
+        for p in (gui_proc, denied_proc, daemon_proc):
             if p is not None and p.poll() is None:
                 p.kill()
         client.close()

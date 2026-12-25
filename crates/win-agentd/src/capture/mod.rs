@@ -4,7 +4,7 @@ pub mod encode;
 pub mod gdi;
 pub mod wgc;
 
-use crate::capture::diff::TileGridHash;
+use crate::capture::diff::{TileGridHash, fast_quiescence_signature};
 use crate::capture::dxgi::DxgiCaptureManager;
 use crate::capture::encode::{FrameStore, crop_bgra, encode_bgra_frame};
 use crate::capture::gdi::{RawBgraFrame, capture_virtual_rect_gdi};
@@ -12,7 +12,7 @@ use crate::capture::wgc::{WgcCaptureManager, WgcTarget};
 use crate::safety::{SafetyGuard, redact_rgba_regions};
 use crate::win_ops::{
     active_window_info, list_displays, list_top_level_windows, resolve_target_window,
-    virtual_desktop_rect, window_dpi,
+    validate_point_fast, virtual_desktop_rect, window_dpi,
 };
 use std::sync::Arc;
 use std::thread;
@@ -50,6 +50,21 @@ impl CaptureEngine {
             frames: Arc::new(FrameStore::new()),
             guard,
         }
+    }
+
+    pub fn warmup(&self) {
+        self.wgc.warmup();
+    }
+
+    fn denied_rects_if_enabled(&self) -> Vec<RectI32> {
+        if !self.guard.config.redact_denied_in_full_capture {
+            return Vec::new();
+        }
+        list_top_level_windows(&self.guard)
+            .into_iter()
+            .filter(|w| w.is_denied && w.state != "minimized" && !w.rect.is_empty())
+            .map(|w| w.rect)
+            .collect()
     }
 
     pub fn resolve_point(
@@ -95,17 +110,6 @@ impl CaptureEngine {
         rect: Option<[i32; 4]>,
         display_idx: Option<u32>,
     ) -> Result<(RawBgraFrame, u32, Vec<RectI32>), AgentError> {
-        let all_wins = list_top_level_windows(&self.guard);
-        let denied_rects: Vec<RectI32> = if self.guard.config.redact_denied_in_full_capture {
-            all_wins
-                .iter()
-                .filter(|w| w.is_denied && w.state != "minimized" && !w.rect.is_empty())
-                .map(|w| w.rect)
-                .collect()
-        } else {
-            Vec::new()
-        };
-
         match scope {
             "active_window" | "window" => {
                 let win = if scope == "active_window" {
@@ -136,15 +140,17 @@ impl CaptureEngine {
                 let h_isize = win.hwnd as isize;
                 let dpi = window_dpi(HWND(h_isize as *mut _));
                 match self.wgc.capture_target(WgcTarget::Window(h_isize), win.rect) {
-                    Ok(frame) => Ok((frame, dpi, denied_rects)),
+                    // WGC CreateForWindow captures only this already-validated non-denied HWND surface.
+                    Ok(frame) => Ok((frame, dpi, Vec::new())),
                     Err(e) => {
                         tracing::debug!("WGC window capture fell back to GDI: {e}");
                         let frame = capture_virtual_rect_gdi(win.rect)?;
-                        Ok((frame, dpi, denied_rects))
+                        Ok((frame, dpi, self.denied_rects_if_enabled()))
                     }
                 }
             }
             "display" => {
+                let denied_rects = self.denied_rects_if_enabled();
                 let displays = list_displays();
                 let target_idx = display_idx.unwrap_or(0);
                 let disp = displays.into_iter().find(|d| d.index == target_idx).ok_or_else(|| {
@@ -176,6 +182,7 @@ impl CaptureEngine {
                 }
             }
             "rect" => {
+                let denied_rects = self.denied_rects_if_enabled();
                 let arr = rect.ok_or_else(|| {
                     AgentError::new(
                         ErrorCode::InvalidArgument,
@@ -187,6 +194,7 @@ impl CaptureEngine {
                 Ok((frame, 96, denied_rects))
             }
             "full" | _ => {
+                let denied_rects = self.denied_rects_if_enabled();
                 let displays = list_displays();
                 if displays.len() == 1 {
                     let d = &displays[0];
@@ -201,6 +209,144 @@ impl CaptureEngine {
         }
     }
 
+    pub fn sample_pixel(&self, pt: PointI32) -> Result<serde_json::Value, AgentError> {
+        validate_point_fast(pt, &self.guard)?;
+        let (r, g, b) = if let Some(win) = active_window_info(&self.guard) {
+            if !win.is_denied
+                && win.state != "minimized"
+                && win.rect.contains_point(pt)
+            {
+                if let Ok(raw) = self.wgc.capture_target(WgcTarget::Window(win.hwnd as isize), win.rect) {
+                    let lx = (pt.x - win.rect.left).clamp(0, raw.width.saturating_sub(1) as i32) as usize;
+                    let ly = (pt.y - win.rect.top).clamp(0, raw.height.saturating_sub(1) as i32) as usize;
+                    let off = (ly * raw.width as usize + lx) * 4;
+                    if off + 2 < raw.bgra.len() {
+                        (raw.bgra[off + 2], raw.bgra[off + 1], raw.bgra[off])
+                    } else {
+                        (0, 0, 0)
+                    }
+                } else {
+                    let raw = capture_virtual_rect_gdi(RectI32::new(pt.x, pt.y, pt.x + 1, pt.y + 1))?;
+                    (raw.bgra[2], raw.bgra[1], raw.bgra[0])
+                }
+            } else {
+                let raw = capture_virtual_rect_gdi(RectI32::new(pt.x, pt.y, pt.x + 1, pt.y + 1))?;
+                (raw.bgra[2], raw.bgra[1], raw.bgra[0])
+            }
+        } else {
+            let raw = capture_virtual_rect_gdi(RectI32::new(pt.x, pt.y, pt.x + 1, pt.y + 1))?;
+            (raw.bgra[2], raw.bgra[1], raw.bgra[0])
+        };
+
+        Ok(serde_json::json!({
+            "x": pt.x,
+            "y": pt.y,
+            "r": r,
+            "g": g,
+            "b": b,
+            "hex": format!("#{r:02x}{g:02x}{b:02x}")
+        }))
+    }
+
+    pub fn sample_rect_stats(&self, rect: RectI32) -> Result<serde_json::Value, AgentError> {
+        if rect.is_empty() {
+            return Err(AgentError::new(
+                ErrorCode::InvalidArgument,
+                "sample_rect requires positive width and height",
+            ));
+        }
+        let denied_rects = self.denied_rects_if_enabled();
+        for dr in &denied_rects {
+            if !rect.intersect(*dr).is_empty() {
+                return Err(AgentError::new(
+                    ErrorCode::DeniedSensitiveWindow,
+                    "Blocked sample_rect overlapping a sensitive denylisted window",
+                ));
+            }
+        }
+
+        let (pixels, w, h) = if let Some(win) = active_window_info(&self.guard) {
+            if !win.is_denied
+                && win.state != "minimized"
+                && win.rect.contains_point(PointI32 { x: rect.left, y: rect.top })
+                && win.rect.contains_point(PointI32 { x: rect.right - 1, y: rect.bottom - 1 })
+            {
+                match self.wgc.capture_target(WgcTarget::Window(win.hwnd as isize), win.rect) {
+                    Ok(raw) => {
+                        let local = RectI32::new(
+                            rect.left - win.rect.left,
+                            rect.top - win.rect.top,
+                            rect.right - win.rect.left,
+                            rect.bottom - win.rect.top,
+                        );
+                        crop_bgra(&raw.bgra, raw.width, raw.height, local)?
+                    }
+                    Err(_) => {
+                        let gdi = capture_virtual_rect_gdi(rect)?;
+                        (Arc::try_unwrap(gdi.bgra).unwrap_or_else(|a| (*a).clone()), gdi.width, gdi.height)
+                    }
+                }
+            } else {
+                let gdi = capture_virtual_rect_gdi(rect)?;
+                (Arc::try_unwrap(gdi.bgra).unwrap_or_else(|a| (*a).clone()), gdi.width, gdi.height)
+            }
+        } else {
+            let gdi = capture_virtual_rect_gdi(rect)?;
+            (Arc::try_unwrap(gdi.bgra).unwrap_or_else(|a| (*a).clone()), gdi.width, gdi.height)
+        };
+
+        let total = (w as usize) * (h as usize);
+        let mut sum_r = 0u64;
+        let mut sum_g = 0u64;
+        let mut sum_b = 0u64;
+        let mut non_white = 0usize;
+        let mut non_black = 0usize;
+        let mut color_bits = [0u64; 64]; // 4096-bit stack bitset for 4-bit/channel RGB quantization
+
+        for px in pixels.chunks_exact(4) {
+            let b = px[0];
+            let g = px[1];
+            let r = px[2];
+            sum_r += r as u64;
+            sum_g += g as u64;
+            sum_b += b as u64;
+            if r < 248 || g < 248 || b < 248 {
+                non_white += 1;
+            }
+            if r > 8 || g > 8 || b > 8 {
+                non_black += 1;
+            }
+            let bucket = (((r >> 4) as usize) << 8) | (((g >> 4) as usize) << 4) | ((b >> 4) as usize);
+            color_bits[bucket >> 6] |= 1u64 << (bucket & 63);
+        }
+
+        let unique_quantized: u32 = color_bits.iter().map(|word| word.count_ones()).sum();
+        let denom = total.max(1) as f64;
+        let cx = (w / 2) as usize;
+        let cy = (h / 2) as usize;
+        let coff = (cy * w as usize + cx) * 4;
+        let (cr, cg, cb) = if coff + 2 < pixels.len() {
+            (pixels[coff + 2], pixels[coff + 1], pixels[coff])
+        } else {
+            (0, 0, 0)
+        };
+
+        Ok(serde_json::json!({
+            "rect": rect,
+            "width": w,
+            "height": h,
+            "mean_rgb": [
+                (sum_r as f64 / denom).round() as u8,
+                (sum_g as f64 / denom).round() as u8,
+                (sum_b as f64 / denom).round() as u8
+            ],
+            "non_white_ratio": ((non_white as f64 / denom) * 10000.0).round() / 10000.0,
+            "non_black_ratio": ((non_black as f64 / denom) * 10000.0).round() / 10000.0,
+            "unique_quantized_colors": unique_quantized,
+            "center_hex": format!("#{cr:02x}{cg:02x}{cb:02x}")
+        }))
+    }
+
     pub fn capture_for_observe(&self, req: &ObserveRequest) -> Result<CaptureOutcome, AgentError> {
         let (mut raw, dpi, denied_rects) = self.grab_raw_for_scope(
             &req.scope,
@@ -211,8 +357,9 @@ impl CaptureEngine {
         )?;
 
         let pre_redacted = if !denied_rects.is_empty() {
+            let buf = std::sync::Arc::make_mut(&mut raw.bgra);
             redact_rgba_regions(
-                &mut raw.bgra,
+                buf,
                 raw.width,
                 raw.height,
                 raw.virtual_rect,
@@ -249,7 +396,7 @@ impl CaptureEngine {
                 "png"
             };
             let mut payload = encode_bgra_frame(
-                cropped,
+                std::sync::Arc::new(cropped),
                 cw,
                 ch,
                 actual_virtual,
@@ -305,7 +452,7 @@ impl CaptureEngine {
                     raw.virtual_rect.top + (drect.bottom as f64 * scale_y).ceil() as i32,
                 );
                 let mut payload = encode_bgra_frame(
-                    cropped,
+                    std::sync::Arc::new(cropped),
                     cw,
                     ch,
                     dirty_vrect,
@@ -372,8 +519,7 @@ impl CaptureEngine {
         let Ok((first_raw, _, _)) = self.grab_raw_for_scope(scope, None, None, None, None) else {
             return Ok((false, started.elapsed().as_millis() as u64));
         };
-        let initial_hash = TileGridHash::compute_bgra(&first_raw.bgra, first_raw.width, first_raw.height);
-        let mut last_hash = initial_hash.clone();
+        let mut last_sig = fast_quiescence_signature(&first_raw.bgra, first_raw.width, first_raw.height);
         let mut saw_change = false;
         let mut stable_since = Instant::now();
 
@@ -388,11 +534,10 @@ impl CaptureEngine {
             let Ok((cur_raw, _, _)) = self.grab_raw_for_scope(scope, None, None, None, None) else {
                 continue;
             };
-            let cur_hash = TileGridHash::compute_bgra(&cur_raw.bgra, cur_raw.width, cur_raw.height);
-            let (delta_from_last, _) = last_hash.diff(&cur_hash, 0);
-            if delta_from_last > 0 {
+            let cur_sig = fast_quiescence_signature(&cur_raw.bgra, cur_raw.width, cur_raw.height);
+            if cur_sig != last_sig {
                 saw_change = true;
-                last_hash = cur_hash;
+                last_sig = cur_sig;
                 stable_since = Instant::now();
                 continue;
             }

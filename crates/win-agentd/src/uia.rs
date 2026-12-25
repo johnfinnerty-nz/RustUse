@@ -365,10 +365,15 @@ impl UiaWorkerState {
                     continue;
                 }
 
-                let control_type = el
+                let raw_ct = el
                     .CachedLocalizedControlType()
                     .map(|b| b.to_string())
-                    .unwrap_or_else(|_| role.to_string());
+                    .unwrap_or_default();
+                let control_type = if raw_ct.eq_ignore_ascii_case(role) {
+                    String::new()
+                } else {
+                    raw_ct
+                };
                 let focused = el
                     .CachedHasKeyboardFocus()
                     .map(|b| b.as_bool())
@@ -393,7 +398,9 @@ impl UiaWorkerState {
                     .and_then(|st| match windows::Win32::UI::Accessibility::ToggleState(st) {
                         ToggleState_On => Some("on".to_string()),
                         ToggleState_Off => Some("off".to_string()),
-                        ToggleState_Indeterminate => Some("indeterminate".to_string()),
+                        ToggleState_Indeterminate if role == "checkbox" => {
+                            Some("indeterminate".to_string())
+                        }
                         _ => None,
                     });
 
@@ -433,6 +440,252 @@ impl UiaWorkerState {
             }
 
             Ok(results)
+        }
+    }
+
+    fn build_role_condition(&self, role_hint: &str) -> Option<IUIAutomationCondition> {
+        let r = role_hint.trim().to_ascii_lowercase();
+        unsafe {
+            match r.as_str() {
+                "button" => {
+                    let c1 = self
+                        .uia
+                        .CreatePropertyCondition(
+                            UIA_ControlTypePropertyId,
+                            &VARIANT::from(UIA_ButtonControlTypeId.0),
+                        )
+                        .ok()?;
+                    let c2 = self
+                        .uia
+                        .CreatePropertyCondition(
+                            UIA_ControlTypePropertyId,
+                            &VARIANT::from(UIA_SplitButtonControlTypeId.0),
+                        )
+                        .ok()?;
+                    self.uia.CreateOrCondition(&c1, &c2).ok()
+                }
+                "edit" | "textbox" | "text box" => self
+                    .uia
+                    .CreatePropertyCondition(
+                        UIA_ControlTypePropertyId,
+                        &VARIANT::from(UIA_EditControlTypeId.0),
+                    )
+                    .ok(),
+                "checkbox" | "check box" => self
+                    .uia
+                    .CreatePropertyCondition(
+                        UIA_ControlTypePropertyId,
+                        &VARIANT::from(UIA_CheckBoxControlTypeId.0),
+                    )
+                    .ok(),
+                "radio" | "radio button" => self
+                    .uia
+                    .CreatePropertyCondition(
+                        UIA_ControlTypePropertyId,
+                        &VARIANT::from(UIA_RadioButtonControlTypeId.0),
+                    )
+                    .ok(),
+                "combobox" | "combo box" => self
+                    .uia
+                    .CreatePropertyCondition(
+                        UIA_ControlTypePropertyId,
+                        &VARIANT::from(UIA_ComboBoxControlTypeId.0),
+                    )
+                    .ok(),
+                "menuitem" | "menu item" => self
+                    .uia
+                    .CreatePropertyCondition(
+                        UIA_ControlTypePropertyId,
+                        &VARIANT::from(UIA_MenuItemControlTypeId.0),
+                    )
+                    .ok(),
+                "tab" | "tab item" => self
+                    .uia
+                    .CreatePropertyCondition(
+                        UIA_ControlTypePropertyId,
+                        &VARIANT::from(UIA_TabItemControlTypeId.0),
+                    )
+                    .ok(),
+                "listitem" | "list item" => self
+                    .uia
+                    .CreatePropertyCondition(
+                        UIA_ControlTypePropertyId,
+                        &VARIANT::from(UIA_ListItemControlTypeId.0),
+                    )
+                    .ok(),
+                "link" | "hyperlink" => self
+                    .uia
+                    .CreatePropertyCondition(
+                        UIA_ControlTypePropertyId,
+                        &VARIANT::from(UIA_HyperlinkControlTypeId.0),
+                    )
+                    .ok(),
+                _ => None,
+            }
+        }
+    }
+
+    fn match_hwnd(
+        &mut self,
+        hwnd: u64,
+        text: Option<&str>,
+        role: Option<&str>,
+    ) -> Result<Option<UiaElementInfo>, AgentError> {
+        unsafe {
+            let root = self
+                .uia
+                .ElementFromHandle(HWND(hwnd as usize as *mut _))
+                .map_err(|e| {
+                    AgentError::new(
+                        ErrorCode::TargetNotFound,
+                        format!("UIA ElementFromHandle({hwnd:#x}) failed: {e}"),
+                    )
+                })?;
+
+            let win_rect = root
+                .CurrentBoundingRectangle()
+                .map(|r| RectI32::new(r.left, r.top, r.right, r.bottom))
+                .unwrap_or_else(|_| RectI32::new(-32000, -32000, 32000, 32000));
+
+            let cond = match role.and_then(|r| self.build_role_condition(r)) {
+                Some(rc) => self
+                    .uia
+                    .CreateAndCondition(&self.base_cond, &rc)
+                    .unwrap_or_else(|_| self.base_cond.clone()),
+                None => self.base_cond.clone(),
+            };
+
+            let arr = root
+                .FindAllBuildCache(TreeScope_Descendants, &cond, &self.cache_req)
+                .map_err(|e| {
+                    AgentError::new(
+                        ErrorCode::InternalError,
+                        format!("UIA FindAllBuildCache(match) failed: {e}"),
+                    )
+                })?;
+
+            let text_lc = text.map(str::to_ascii_lowercase);
+            let role_lc = role.map(str::to_ascii_lowercase);
+            let total = arr.Length().unwrap_or(0).max(0) as usize;
+
+            for i in 0..total {
+                let Ok(el) = arr.GetElement(i as i32) else {
+                    continue;
+                };
+                let ct_id = el.CachedControlType().map(|c| c.0).unwrap_or(0);
+                let (el_role, is_primary_interactive) = role_for_control_type(ct_id);
+                let kb_focusable = el
+                    .CachedIsKeyboardFocusable()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                if !is_primary_interactive && !kb_focusable {
+                    continue;
+                }
+
+                let raw_ct = el
+                    .CachedLocalizedControlType()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                if let Some(ref r) = role_lc {
+                    let role_match = el_role.to_ascii_lowercase().contains(r)
+                        || raw_ct.to_ascii_lowercase().contains(r);
+                    if !role_match {
+                        continue;
+                    }
+                }
+
+                let name = el.CachedName().map(|b| b.to_string()).unwrap_or_default();
+                let auto_id = el
+                    .CachedAutomationId()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default();
+                let is_password = el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+                let value = if is_password {
+                    None
+                } else {
+                    el.GetCachedPropertyValue(UIA_ValueValuePropertyId)
+                        .ok()
+                        .and_then(|v| {
+                            let s = v.to_string();
+                            if s.is_empty() { None } else { Some(s) }
+                        })
+                };
+
+                if let Some(ref t) = text_lc {
+                    let text_match = name.to_ascii_lowercase().contains(t)
+                        || auto_id.to_ascii_lowercase().contains(t)
+                        || value
+                            .as_deref()
+                            .map(|v| v.to_ascii_lowercase().contains(t))
+                            .unwrap_or(false);
+                    if !text_match {
+                        continue;
+                    }
+                }
+
+                let Ok(raw_rc) = el.CachedBoundingRectangle() else {
+                    continue;
+                };
+                let elem_rc = RectI32::new(raw_rc.left, raw_rc.top, raw_rc.right, raw_rc.bottom)
+                    .intersect(win_rect);
+                if elem_rc.is_empty() {
+                    continue;
+                }
+
+                let control_type = if raw_ct.eq_ignore_ascii_case(el_role) {
+                    String::new()
+                } else {
+                    raw_ct
+                };
+                let focused = el
+                    .CachedHasKeyboardFocus()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                let toggle_state = el
+                    .GetCachedPropertyValue(UIA_ToggleToggleStatePropertyId)
+                    .ok()
+                    .and_then(|v| i32::try_from(&v).ok())
+                    .and_then(|st| match windows::Win32::UI::Accessibility::ToggleState(st) {
+                        ToggleState_On => Some("on".to_string()),
+                        ToggleState_Off => Some("off".to_string()),
+                        ToggleState_Indeterminate if el_role == "checkbox" => {
+                            Some("indeterminate".to_string())
+                        }
+                        _ => None,
+                    });
+                let expand_state = el
+                    .GetCachedPropertyValue(UIA_ExpandCollapseExpandCollapseStatePropertyId)
+                    .ok()
+                    .and_then(|v| i32::try_from(&v).ok())
+                    .and_then(|st| {
+                        match windows::Win32::UI::Accessibility::ExpandCollapseState(st) {
+                            ExpandCollapseState_Expanded => Some("expanded".to_string()),
+                            ExpandCollapseState_Collapsed => Some("collapsed".to_string()),
+                            ExpandCollapseState_PartiallyExpanded => Some("partial".to_string()),
+                            _ => None,
+                        }
+                    });
+
+                let center = elem_rc.center();
+                let ref_id = self.store_ref(hwnd, center, el);
+                return Ok(Some(UiaElementInfo {
+                    ref_id,
+                    role: el_role.to_string(),
+                    control_type,
+                    name: name.trim().to_string(),
+                    automation_id: auto_id,
+                    rect: elem_rc,
+                    center,
+                    image_center: None,
+                    focused,
+                    value,
+                    toggle_state,
+                    expand_state,
+                    is_password,
+                }));
+            }
+
+            Ok(None)
         }
     }
 
@@ -700,32 +953,7 @@ fn run_uia_mta_worker(rx: mpsc::Receiver<UiaCommand>, guard: SafetyGuard) {
                 role,
                 reply,
             } => {
-                let res = state.query_hwnd(hwnd, 600, None).map(|items| {
-                    let text_lc = text.as_deref().map(str::to_ascii_lowercase);
-                    let role_lc = role.as_deref().map(str::to_ascii_lowercase);
-                    items.into_iter().find(|el| {
-                        let role_ok = match &role_lc {
-                            Some(r) => {
-                                el.role.to_ascii_lowercase().contains(r)
-                                    || el.control_type.to_ascii_lowercase().contains(r)
-                            }
-                            None => true,
-                        };
-                        let text_ok = match &text_lc {
-                            Some(t) => {
-                                el.name.to_ascii_lowercase().contains(t)
-                                    || el.automation_id.to_ascii_lowercase().contains(t)
-                                    || el
-                                        .value
-                                        .as_deref()
-                                        .map(|v| v.to_ascii_lowercase().contains(t))
-                                        .unwrap_or(false)
-                            }
-                            None => true,
-                        };
-                        role_ok && text_ok
-                    })
-                });
+                let res = state.match_hwnd(hwnd, text.as_deref(), role.as_deref());
                 let _ = reply.send(res);
             }
             UiaCommand::PatternOp {

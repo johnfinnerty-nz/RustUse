@@ -355,6 +355,7 @@ pub struct WindowInfo {
 pub struct UiaElementInfo {
     pub ref_id: String,
     pub role: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub control_type: String,
     pub name: String,
     #[serde(skip_serializing_if = "String::is_empty", default)]
@@ -363,6 +364,7 @@ pub struct UiaElementInfo {
     pub center: PointI32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_center: Option<PointI32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub focused: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
@@ -423,7 +425,7 @@ fn default_script_timeout() -> u64 {
     15_000
 }
 fn default_max_actions() -> u32 {
-    200
+    500
 }
 fn default_wait_timeout() -> u64 {
     5_000
@@ -566,6 +568,8 @@ pub struct ActStep {
     pub frame_id: Option<String>,
     #[serde(default)]
     pub coord_space: Option<CoordSpace>,
+    #[serde(default)]
+    pub points: Vec<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -643,6 +647,10 @@ pub struct ClipboardRequest {
     pub action: String,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub image_path: Option<String>,
+    #[serde(default)]
+    pub image_base64: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -766,5 +774,34 @@ mod tests {
         let win_raw = r#"{"action":"move_resize","hwnd":123,"rect":"[10, 20, 810, 620]"}"#;
         let win_req: WindowRequest = serde_json::from_str(win_raw).unwrap();
         assert_eq!(win_req.rect, Some([10, 20, 810, 620]));
+    }
+
+    #[test]
+    fn compact_uia_element_omits_default_fields_and_round_trips() {
+        let el = UiaElementInfo {
+            ref_id: "e1".to_string(),
+            role: "button".to_string(),
+            control_type: String::new(),
+            name: "OK".to_string(),
+            automation_id: String::new(),
+            rect: RectI32::new(10, 20, 110, 60),
+            center: PointI32 { x: 60, y: 40 },
+            image_center: None,
+            focused: false,
+            value: None,
+            toggle_state: None,
+            expand_state: None,
+            is_password: false,
+        };
+        let encoded = serde_json::to_value(&el).unwrap();
+        assert!(encoded.get("focused").is_none());
+        assert!(encoded.get("control_type").is_none());
+        assert!(encoded.get("toggle_state").is_none());
+        assert!(encoded.get("automation_id").is_none());
+
+        let decoded: UiaElementInfo = serde_json::from_value(encoded).unwrap();
+        assert!(!decoded.focused);
+        assert_eq!(decoded.control_type, "");
+        assert_eq!(decoded.name, "OK");
     }
 }

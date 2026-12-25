@@ -12,12 +12,20 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use win_agent_proto::{AgentError, CdpTabInfo, ErrorCode};
 
+struct PersistentCdpState {
+    conn: CdpWsSession,
+    target_id: String,
+    session_id: String,
+    last_used: Instant,
+}
+
 #[derive(Clone)]
 pub struct CdpBridge {
     rt: Arc<Runtime>,
     ports: Vec<u16>,
     attached_target_id: Arc<Mutex<Option<String>>>,
     last_good_ws_url: Arc<Mutex<Option<String>>>,
+    live_session: Arc<tokio::sync::Mutex<Option<PersistentCdpState>>>,
 }
 
 impl CdpBridge {
@@ -33,6 +41,7 @@ impl CdpBridge {
             ports,
             attached_target_id: Arc::new(Mutex::new(None)),
             last_good_ws_url: Arc::new(Mutex::new(None)),
+            live_session: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -192,10 +201,10 @@ impl CdpBridge {
         }
     }
 
-    async fn open_target_session(
+    async fn open_target_session_with_id(
         &self,
         tab_hint: Option<&str>,
-    ) -> Result<(CdpWsSession, String), AgentError> {
+    ) -> Result<(CdpWsSession, String, String), AgentError> {
         let (mut conn, tabs) = self.connect_with_targets().await?;
         let target_id = self.resolve_target_id(tab_hint, &tabs)?;
         let attach_res = conn
@@ -216,7 +225,69 @@ impl CdpBridge {
                 )
             })?
             .to_string();
-        Ok((conn, session_id))
+        Ok((conn, target_id, session_id))
+    }
+
+    async fn send_target_cmd(
+        &self,
+        tab_hint: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, AgentError> {
+        let explicit_hint = tab_hint.map(str::trim).filter(|s| !s.is_empty());
+        let saved_attached = self
+            .attached_target_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+
+        let mut guard = self.live_session.lock().await;
+        if let Some(ref mut live) = *guard {
+            let fresh = live.last_used.elapsed() < Duration::from_secs(45);
+            let target_matches = match explicit_hint {
+                Some(h) => live.target_id.eq_ignore_ascii_case(h),
+                None => match saved_attached.as_deref() {
+                    Some(saved) => live.target_id == saved,
+                    None => true,
+                },
+            };
+            if fresh && target_matches {
+                match live
+                    .conn
+                    .send_cmd(method, params.clone(), Some(&live.session_id))
+                    .await
+                {
+                    Ok(v) => {
+                        live.last_used = Instant::now();
+                        return Ok(v);
+                    }
+                    Err(e) if matches!(e.code, ErrorCode::CdpUnavailable | ErrorCode::Timeout) => {
+                        *guard = None;
+                    }
+                    Err(e) => {
+                        if e.message.contains("Session with given id not found")
+                            || e.message.contains("No target with given id")
+                        {
+                            *guard = None;
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            } else {
+                *guard = None;
+            }
+        }
+
+        let (mut conn, target_id, session_id) = self.open_target_session_with_id(tab_hint).await?;
+        let res = conn.send_cmd(method, params, Some(&session_id)).await?;
+        *guard = Some(PersistentCdpState {
+            conn,
+            target_id,
+            session_id,
+            last_used: Instant::now(),
+        });
+        Ok(res)
     }
 
     pub fn list_tabs(&self) -> Result<Vec<CdpTabInfo>, AgentError> {
@@ -249,6 +320,17 @@ impl CdpBridge {
         if let Ok(mut g) = self.attached_target_id.lock() {
             *g = Some(chosen.id.clone());
         }
+        let chosen_id = chosen.id.clone();
+        self.rt.block_on(async {
+            let mut guard = self.live_session.lock().await;
+            if guard
+                .as_ref()
+                .map(|s| s.target_id != chosen_id)
+                .unwrap_or(false)
+            {
+                *guard = None;
+            }
+        });
         Ok(CdpTabInfo {
             attached: true,
             ..chosen
@@ -293,9 +375,9 @@ impl CdpBridge {
     pub fn eval_js(&self, expression: &str, tab_hint: Option<&str>) -> Result<Value, AgentError> {
         let expr = expression.to_string();
         self.rt.block_on(async {
-            let (mut conn, session_id) = self.open_target_session(tab_hint).await?;
-            let eval_res = conn
-                .send_cmd(
+            let eval_res = self
+                .send_target_cmd(
+                    tab_hint,
                     "Runtime.evaluate",
                     json!({
                         "expression": expr,
@@ -303,7 +385,6 @@ impl CdpBridge {
                         "awaitPromise": true,
                         "userGesture": true
                     }),
-                    Some(&session_id),
                 )
                 .await?;
 
@@ -323,8 +404,7 @@ impl CdpBridge {
     pub fn navigate(&self, url: &str, tab_hint: Option<&str>) -> Result<Value, AgentError> {
         let nav_url = url.to_string();
         self.rt.block_on(async {
-            let (mut conn, session_id) = self.open_target_session(tab_hint).await?;
-            conn.send_cmd("Page.navigate", json!({ "url": nav_url }), Some(&session_id))
+            self.send_target_cmd(tab_hint, "Page.navigate", json!({ "url": nav_url }))
                 .await
         })
     }
@@ -332,9 +412,8 @@ impl CdpBridge {
     pub fn ax_tree(&self, tab_hint: Option<&str>, max_nodes: usize) -> Result<Value, AgentError> {
         let cap = max_nodes.clamp(1, 2_000);
         self.rt.block_on(async {
-            let (mut conn, session_id) = self.open_target_session(tab_hint).await?;
-            let raw = conn
-                .send_cmd("Accessibility.getFullAXTree", json!({}), Some(&session_id))
+            let raw = self
+                .send_target_cmd(tab_hint, "Accessibility.getFullAXTree", json!({}))
                 .await?;
             let nodes = compact_ax_tree_nodes(&raw, cap);
             Ok(json!({

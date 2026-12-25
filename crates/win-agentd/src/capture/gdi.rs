@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use win_agent_proto::{AgentError, ErrorCode, RectI32};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
@@ -7,7 +8,7 @@ use windows::Win32::Graphics::Gdi::{
 
 #[derive(Debug, Clone)]
 pub struct RawBgraFrame {
-    pub bgra: Vec<u8>,
+    pub bgra: Arc<Vec<u8>>,
     pub width: u32,
     pub height: u32,
     pub virtual_rect: RectI32,
@@ -102,7 +103,7 @@ pub fn capture_virtual_rect_gdi(rect: RectI32) -> Result<RawBgraFrame, AgentErro
             let mut bgra = Vec::with_capacity(byte_len);
             bgra.extend_from_slice(src);
             Ok(RawBgraFrame {
-                bgra,
+                bgra: Arc::new(bgra),
                 width: w as u32,
                 height: h as u32,
                 virtual_rect: rect,

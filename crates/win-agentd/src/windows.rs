@@ -1,4 +1,4 @@
-use crate::safety::{SafetyGuard, is_pid_elevated};
+use crate::safety::SafetyGuard;
 use std::collections::HashMap;
 use std::path::Path;
 use win_agent_proto::{AgentError, ErrorCode, PointI32, RectI32, WindowInfo};
@@ -207,8 +207,7 @@ pub fn inspect_single_window(hwnd: HWND, fg: HWND, guard: &SafetyGuard) -> Optio
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let process_name = query_process_name(pid);
-        let is_elevated = is_pid_elevated(pid);
+        let (process_name, is_elevated) = guard.lookup_or_insert_pid(pid, query_process_name);
         let title = get_window_title(hwnd);
         let class_name = get_window_class(hwnd);
         let rect = get_window_frame_rect(hwnd);
@@ -288,7 +287,7 @@ pub fn list_top_level_windows(guard: &SafetyGuard) -> Vec<WindowInfo> {
         }
         let (process_name, is_elevated) = proc_cache
             .entry(pid)
-            .or_insert_with(|| (query_process_name(pid), is_pid_elevated(pid)))
+            .or_insert_with(|| guard.lookup_or_insert_pid(pid, query_process_name))
             .clone();
 
         let state = if is_min {
@@ -327,18 +326,35 @@ pub fn active_window_info(guard: &SafetyGuard) -> Option<WindowInfo> {
     inspect_single_window(target, target, guard)
 }
 
-pub fn root_window_at_point(p: PointI32, guard: &SafetyGuard) -> Option<WindowInfo> {
-    unsafe {
-        let pt = windows::Win32::Foundation::POINT { x: p.x, y: p.y };
-        let hwnd = WindowFromPoint(pt);
-        if hwnd.0.is_null() {
-            return None;
-        }
-        let root = GetAncestor(hwnd, GA_ROOT);
-        let target = if root.0.is_null() { hwnd } else { root };
-        let fg = GetForegroundWindow();
-        inspect_single_window(target, fg, guard)
+pub fn validate_root_hwnd_fast(hwnd: HWND, guard: &SafetyGuard) -> Result<(), AgentError> {
+    if hwnd.0.is_null() {
+        return Ok(());
     }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let target = if root.0.is_null() { hwnd } else { root };
+    let target_u64 = target.0 as usize as u64;
+    if let Some(cached) = guard.get_cached_hwnd_validation(target_u64) {
+        return cached;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    let res = if let Some(win) = inspect_single_window(target, fg, guard) {
+        guard.validate_target_window(&win)
+    } else {
+        Ok(())
+    };
+    guard.store_hwnd_validation(target_u64, res.clone());
+    res
+}
+
+pub fn validate_point_fast(p: PointI32, guard: &SafetyGuard) -> Result<(), AgentError> {
+    let pt = windows::Win32::Foundation::POINT { x: p.x, y: p.y };
+    let hwnd = unsafe { WindowFromPoint(pt) };
+    validate_root_hwnd_fast(hwnd, guard)
+}
+
+pub fn validate_foreground_fast(guard: &SafetyGuard) -> Result<(), AgentError> {
+    let fg = unsafe { GetForegroundWindow() };
+    validate_root_hwnd_fast(fg, guard)
 }
 
 pub fn resolve_target_window(

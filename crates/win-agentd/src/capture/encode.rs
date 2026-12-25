@@ -5,8 +5,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder};
+use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use win_agent_proto::{AgentError, ErrorCode, FrameMeta, ImagePayload, RectI32};
@@ -86,21 +87,21 @@ pub fn crop_bgra(
     Ok((out, cw, ch))
 }
 
-pub fn resize_bgra_if_needed(
-    bgra: Vec<u8>,
+pub fn resize_bgra_if_needed<'a>(
+    bgra: &'a [u8],
     width: u32,
     height: u32,
     max_edge: u32,
-) -> Result<(Vec<u8>, u32, u32), AgentError> {
+) -> Result<(Cow<'a, [u8]>, u32, u32), AgentError> {
     if max_edge == 0 || (width <= max_edge && height <= max_edge) {
-        return Ok((bgra, width, height));
+        return Ok((Cow::Borrowed(bgra), width, height));
     }
     let long_edge = width.max(height) as f64;
     let scale = (max_edge as f64) / long_edge;
     let dst_w = ((width as f64 * scale).round() as u32).max(1);
     let dst_h = ((height as f64 * scale).round() as u32).max(1);
 
-    let src_img = ImageRef::new(width, height, &bgra, PixelType::U8x4)
+    let src_img = ImageRef::new(width, height, bgra, PixelType::U8x4)
         .map_err(|e| AgentError::new(ErrorCode::InternalError, format!("ImageRef error: {e}")))?;
     let mut dst_img = Image::new(dst_w, dst_h, PixelType::U8x4);
 
@@ -110,11 +111,11 @@ pub fn resize_bgra_if_needed(
         .resize(&src_img, &mut dst_img, &opts)
         .map_err(|e| AgentError::new(ErrorCode::InternalError, format!("SIMD resize failed: {e}")))?;
 
-    Ok((dst_img.into_vec(), dst_w, dst_h))
+    Ok((Cow::Owned(dst_img.into_vec()), dst_w, dst_h))
 }
 
 pub fn encode_bgra_frame(
-    mut bgra: Vec<u8>,
+    mut bgra: Arc<Vec<u8>>,
     width: u32,
     height: u32,
     virtual_rect: RectI32,
@@ -128,20 +129,21 @@ pub fn encode_bgra_frame(
     store: &FrameStore,
     precomputed_hash: Option<TileGridHash>,
 ) -> Result<ImagePayload, AgentError> {
-    // Redact any denied sensitive windows BEFORE hashing or resizing so redacted bytes never enter encoder
+    // Redact any denied sensitive windows BEFORE hashing or resizing so unredacted bytes never enter encoder
     let redacted_windows = if !denied_virtual_rects.is_empty() {
-        redact_rgba_regions(&mut bgra, width, height, virtual_rect, denied_virtual_rects)
+        let buf = Arc::make_mut(&mut bgra);
+        redact_rgba_regions(buf, width, height, virtual_rect, denied_virtual_rects)
     } else {
         0
     };
 
     let tile_hash = precomputed_hash.unwrap_or_else(|| TileGridHash::compute_bgra(&bgra, width, height));
-    let (resized, out_w, out_h) = resize_bgra_if_needed(bgra, width, height, max_edge)?;
+    let (resized, out_w, out_h) = resize_bgra_if_needed(&bgra, width, height, max_edge)?;
 
     let use_png = format.eq_ignore_ascii_case("png");
     let (mime_type, encoded_bytes) = if use_png {
         // PNG expects RGBA; swizzle only when PNG is requested (typically small zoom_crop)
-        let mut rgba = resized;
+        let mut rgba = resized.into_owned();
         for px in rgba.chunks_exact_mut(4) {
             px.swap(0, 2);
             px[3] = 255;
@@ -164,7 +166,7 @@ pub fn encode_bgra_frame(
         let q = quality.clamp(10, 100);
         let mut buf = Vec::with_capacity(((out_w as usize) * (out_h as usize)) / 3);
         let enc = JpegEncoder::new(&mut buf, q);
-        enc.encode(&resized, out_w as u16, out_h as u16, JpegColorType::Bgra)
+        enc.encode(resized.as_ref(), out_w as u16, out_h as u16, JpegColorType::Bgra)
             .map_err(|e| AgentError::new(ErrorCode::InternalError, format!("JPEG SIMD encode error: {e}")))?;
         ("image/jpeg".to_string(), buf)
     };
@@ -204,11 +206,11 @@ mod tests {
         let store = FrameStore::new();
         let w = 640u32;
         let h = 480u32;
-        let bgra = vec![128u8; (w * h * 4) as usize];
+        let bgra = Arc::new(vec![128u8; (w * h * 4) as usize]);
         let vrect = RectI32::new(0, 0, 640, 480);
 
         let jpg = encode_bgra_frame(
-            bgra.clone(),
+            Arc::clone(&bgra),
             w,
             h,
             vrect,
