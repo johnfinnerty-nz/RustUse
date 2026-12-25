@@ -122,6 +122,7 @@ const JS_SDK_PRELUDE: &str = r#"
     event: (opts) => callHost("wait", opts),
     activeWindow: (window_title, timeout_ms = 5000) => callHost("wait", { kind: "active_window", window_title, timeout_ms }),
     windowOpened: (window_title, timeout_ms = 5000) => callHost("wait", { kind: "window_opened", window_title, timeout_ms }),
+    titleChanged: (previous_title, timeout_ms = 2000) => callHost("wait", { kind: "title_changed", match_text: previous_title === undefined ? undefined : String(previous_title), timeout_ms }),
     caretReady: (timeout_ms = 2000) => callHost("wait", { kind: "caret_ready", timeout_ms }),
     settle: (quiet_ms = 100, timeout_ms = 800) => callHost("wait", { kind: "screen_settled", quiet_ms, timeout_ms }),
     uiaMatch: (match_text, opts = {}) => callHost("wait", Object.assign({ kind: "uia_match", match_text }, opts))
@@ -135,7 +136,9 @@ const JS_SDK_PRELUDE: &str = r#"
 
   g.clipboard = {
     get: () => callHost("clipboard", { action: "get" }).text,
+    getText: () => callHost("clipboard", { action: "get" }).text,
     set: (text) => callHost("clipboard", { action: "set", text: String(text) }),
+    setText: (text) => callHost("clipboard", { action: "set", text: String(text) }),
     setImage: (src) => {
       const s = String(src || "");
       const looksLikeBase64 = s.startsWith("data:image/") || (s.length > 260 && !s.includes("\\") && !s.includes("/"));
@@ -861,7 +864,7 @@ mod tests {
         // 4. Verify new fast-path and helper bindings are wired in JS SDK
         let out3 = repl
             .execute(RunScriptRequest {
-                code: "return { hasPixel: typeof screen.pixel === 'function', hasSampleRect: typeof screen.sampleRect === 'function', hasPolyline: typeof input.polyline === 'function', hasBatch: typeof input.batch === 'function', hasSetImage: typeof clipboard.setImage === 'function', hasPasteImage: typeof clipboard.pasteImage === 'function', hasCaretReady: typeof wait.caretReady === 'function', hasFastMove: typeof globalThis.__winagent_fast_move === 'function' };".to_string(),
+                code: "return { hasPixel: typeof screen.pixel === 'function', hasSampleRect: typeof screen.sampleRect === 'function', hasPolyline: typeof input.polyline === 'function', hasBatch: typeof input.batch === 'function', hasSetImage: typeof clipboard.setImage === 'function', hasPasteImage: typeof clipboard.pasteImage === 'function', hasSetText: typeof clipboard.setText === 'function', hasGetText: typeof clipboard.getText === 'function', hasCaretReady: typeof wait.caretReady === 'function', hasTitleChanged: typeof wait.titleChanged === 'function', hasFastMove: typeof globalThis.__winagent_fast_move === 'function' };".to_string(),
                 session_id: "s1".to_string(),
                 reset: false,
                 timeout_ms: 2_000,
@@ -876,7 +879,10 @@ mod tests {
             "hasBatch",
             "hasSetImage",
             "hasPasteImage",
+            "hasSetText",
+            "hasGetText",
             "hasCaretReady",
+            "hasTitleChanged",
             "hasFastMove",
         ] {
             assert_eq!(out3.summary_json["result"][key], json!(true), "missing {key}");

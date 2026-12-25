@@ -24,11 +24,10 @@ use windows::core::{PCWSTR, PWSTR};
 
 const SERVER_INSTRUCTIONS: &str = "WinAgent high-speed Windows computer-use engine. \
 Prefer `observe` (active_window JPEG with frame_id; `uia=true` defaults to compact tabular `uia_compact` output, pass `uia_format='json'` for nested objects) \
-and collapse multi-step UI sequences into a single `act` batch \
-(with `after: { capture: \"active_window\", wait_settle_ms: 100 }`) or a stateful `run_script` JS call (`desk` + `cdp` APIs) \
-to avoid extra round-trips. In `run_script`, prefer `wait.caretReady()` before `input.type`, `screen.pixel` / `screen.sampleRect` for fast in-script checks instead of extra screenshot turns, \
-`duration_ms: 0` or high-res paced drags (`input.drag` / `input.polyline`), and `clipboard.pasteImage(path)` (`clipboard(action='set_image')` + `ctrl+v`) for instant PNG pasting. \
-Pass coordinates in the returned image's pixel space alongside `frame_id`.";
+and collapse multi-step UI sequences into a single `act` batch or stateful `run_script` JS call (`desk` + `cdp` APIs). \
+In `run_script`: `clipboard.set`/`setText`/`get`/`getText`/`pasteImage`, `wait.titleChanged(prevTitle, ms)`, `wait.caretReady(ms)`, `wait.windowOpened(title, ms)`, \
+`screen.pixel(x,y)`/`sampleRect([l,t,r,b])`, `input.click`/`drag`/`polyline`/`type`/`hotkey`/`sleep`. \
+For text/code saves, verify `win.active().title` contains 'Save As' before typing a path, and skip `return_capture` when disk read verifies the output.";
 
 fn current_user_sid() -> String {
     unsafe {
@@ -346,7 +345,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["kind"],
                 "properties": {
-                    "kind": { "type": "string", "enum": ["active_window", "window_opened", "focus_changed", "caret_ready", "screen_changed", "screen_settled", "uia_match", "cdp_selector"] },
+                    "kind": { "type": "string", "enum": ["active_window", "window_opened", "focus_changed", "title_changed", "caret_ready", "screen_changed", "screen_settled", "uia_match", "cdp_selector"] },
                     "match_text": { "type": "string", "description": "Substring or CSS selector to match." },
                     "window_title": { "type": "string", "description": "Optional window title filter." },
                     "role": { "type": "string", "description": "Optional UIA role filter when kind='uia_match'." },

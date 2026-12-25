@@ -237,6 +237,16 @@ def main() -> int:
             f"(source={caret_out['source']})"
         )
 
+        # 3c. Verify wait(kind='title_changed') returns immediately when current title differs
+        tc_out, _, err = client.call_tool(
+            "wait",
+            {"kind": "title_changed", "match_text": "Previous Title That Differs", "timeout_ms": 1000},
+        )
+        assert not err and tc_out.get("ok") and tc_out.get("waited_ms") == 0, (
+            f"wait(title_changed) failed: {tc_out}"
+        )
+        print(f"[PASS] wait(title_changed): immediate return (title={tc_out.get('title')!r})")
+
         # 4. Single-turn QuickJS-NG `run_script` mutating UIA controls in a loop
         t0 = time.perf_counter()
         script_code = """
@@ -245,6 +255,9 @@ def main() -> int:
             const edit = controls.find(c => c.role === "edit");
             uia.focus(edit.ref_id);
             const caret = wait.caretReady(1500);
+            const tc = wait.titleChanged("Different Previous Title", 1000);
+            clipboard.setText("alias-check");
+            const clipCheck = clipboard.getText();
             for (let i = 0; i < 3; i++) {
                 uia.invoke(btn.ref_id);
             }
@@ -260,6 +273,8 @@ def main() -> int:
             const refreshed = uia.query({ title_match: "WinAgent E2E Harness" });
             return {
                 caretSource: caret.caret.source,
+                titleChangedOk: Boolean(tc && tc.ok),
+                clipCheck,
                 pxHex: px.hex,
                 sampleWidth: st.width,
                 btnName: refreshed.find(c => c.role === "button" && c.name.startsWith("Submit")).name,
@@ -279,6 +294,8 @@ def main() -> int:
         assert not err and len(repl_imgs) == 1, f"run_script failed: {repl_out}"
         assert repl_out["result"]["btnName"] == "Submit (4)", f"Unexpected btnName: {repl_out}"
         assert repl_out["result"]["editVal"] == "Updated via QuickJS REPL", f"Unexpected editVal: {repl_out}"
+        assert repl_out["result"]["titleChangedOk"] is True, f"titleChanged failed: {repl_out}"
+        assert repl_out["result"]["clipCheck"] == "alias-check", f"clipboard alias failed: {repl_out}"
         assert repl_out["result"]["pxHex"].startswith("#"), f"Unexpected pxHex: {repl_out}"
         assert repl_out["result"]["sampleWidth"] == 180, f"Unexpected sampleWidth: {repl_out}"
         print(

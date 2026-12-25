@@ -266,6 +266,63 @@ impl EngineContext {
                     "event": ev
                 }))
             }
+            "title_changed" => {
+                let prev_lc = req
+                    .match_text
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase);
+                let needle_win = req.window_title.as_deref().map(str::to_ascii_lowercase);
+
+                if let Some(ref prev) = prev_lc {
+                    if let Some(cur) = win_ops::active_window_info(&self.guard) {
+                        let cur_lc = cur.title.trim().to_ascii_lowercase();
+                        let win_matches = needle_win
+                            .as_deref()
+                            .map(|w| cur_lc.contains(w) || cur.process_name.to_ascii_lowercase().contains(w))
+                            .unwrap_or(true);
+                        if !cur_lc.is_empty() && cur_lc != *prev && win_matches {
+                            return Ok(json!({
+                                "ok": true,
+                                "kind": "title_changed",
+                                "waited_ms": 0,
+                                "title": cur.title,
+                                "window": cur
+                            }));
+                        }
+                    }
+                }
+
+                let seq = self.events.current_seq();
+                let ev = self.events.wait_for_predicate(seq, timeout, abort_gen, |e| {
+                    if !matches!(e.kind, "title_changed" | "foreground" | "window_shown") {
+                        return false;
+                    }
+                    let t_lc = e.title.trim().to_ascii_lowercase();
+                    if t_lc.is_empty() {
+                        return false;
+                    }
+                    if let Some(ref prev) = prev_lc {
+                        if t_lc == *prev {
+                            return false;
+                        }
+                    }
+                    if let Some(ref w) = needle_win {
+                        if !t_lc.contains(w) && !e.process_name.to_ascii_lowercase().contains(w) {
+                            return false;
+                        }
+                    }
+                    true
+                })?;
+                Ok(json!({
+                    "ok": true,
+                    "kind": "title_changed",
+                    "waited_ms": started.elapsed().as_millis() as u64,
+                    "title": ev.title,
+                    "event": ev
+                }))
+            }
             "caret_ready" => {
                 let deadline = Instant::now() + timeout;
                 loop {
