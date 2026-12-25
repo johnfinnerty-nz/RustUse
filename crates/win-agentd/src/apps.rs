@@ -1,4 +1,6 @@
 use crate::events::EventBus;
+use crate::safety::SafetyGuard;
+use crate::win_ops;
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -131,7 +133,12 @@ impl AppCatalog {
         ))
     }
 
-    pub fn execute(&self, req: &AppRequest, events: &EventBus) -> Result<serde_json::Value, AgentError> {
+    pub fn execute(
+        &self,
+        req: &AppRequest,
+        events: &EventBus,
+        guard: &SafetyGuard,
+    ) -> Result<serde_json::Value, AgentError> {
         match req.action.as_str() {
             "list_installed" => {
                 let mut apps = self.list(false)?;
@@ -164,11 +171,29 @@ impl AppCatalog {
                 } else {
                     None
                 };
+                let target_win = waited_win
+                    .as_ref()
+                    .and_then(|ev| win_ops::resolve_target_window(Some(ev.hwnd), None, guard).ok())
+                    .or_else(|| win_ops::resolve_target_window(None, Some(&matched.name), guard).ok());
+                let focused = if let Some(ref win) = target_win {
+                    if guard.validate_target_window(win).is_ok() {
+                        if win.is_active {
+                            true
+                        } else {
+                            win_ops::focus_window(win, guard).is_ok()
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 Ok(serde_json::json!({
                     "ok": true,
                     "launched": matched.name,
                     "app_id": matched.app_id,
                     "pid": pid,
+                    "focused": focused,
                     "window_detected": waited_win
                 }))
             }
@@ -217,10 +242,34 @@ impl AppCatalog {
                 } else {
                     None
                 };
+                let target_win = waited_win
+                    .as_ref()
+                    .and_then(|ev| win_ops::resolve_target_window(Some(ev.hwnd), None, guard).ok())
+                    .or_else(|| {
+                        if stem.is_empty() {
+                            None
+                        } else {
+                            win_ops::resolve_target_window(None, Some(&stem), guard).ok()
+                        }
+                    });
+                let focused = if let Some(ref win) = target_win {
+                    if guard.validate_target_window(win).is_ok() {
+                        if win.is_active {
+                            true
+                        } else {
+                            win_ops::focus_window(win, guard).is_ok()
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 Ok(serde_json::json!({
                     "ok": true,
                     "pid": pid,
                     "exe": path.to_string_lossy(),
+                    "focused": focused,
                     "window_detected": waited_win
                 }))
             }

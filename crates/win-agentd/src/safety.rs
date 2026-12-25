@@ -28,6 +28,7 @@ pub struct SafetyGuard {
     pub config: Arc<DaemonConfig>,
     started_at: Instant,
     abort_generation: Arc<AtomicU64>,
+    cancel_cooldown_until_ns: Arc<AtomicU64>,
     window_epoch: Arc<AtomicU64>,
     mutation_seq: Arc<AtomicU64>,
     last_mutation_ns: Arc<AtomicU64>,
@@ -46,6 +47,7 @@ impl SafetyGuard {
             config,
             started_at: Instant::now(),
             abort_generation: Arc::new(AtomicU64::new(0)),
+            cancel_cooldown_until_ns: Arc::new(AtomicU64::new(0)),
             window_epoch: Arc::new(AtomicU64::new(1)),
             mutation_seq: Arc::new(AtomicU64::new(0)),
             last_mutation_ns: Arc::new(AtomicU64::new(0)),
@@ -135,9 +137,33 @@ impl SafetyGuard {
 
     pub fn trigger_emergency_abort(&self) -> u64 {
         let next = self.abort_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let now_ns = self.started_at.elapsed().as_nanos() as u64;
+        self.cancel_cooldown_until_ns
+            .store(now_ns.saturating_add(4_000_000_000), Ordering::Release);
         release_all_modifiers_and_buttons();
         tracing::warn!("Emergency abort triggered (generation={next}); released all modifier keys and mouse buttons");
         next
+    }
+
+    pub fn check_not_in_cancel_cooldown(&self) -> Result<(), AgentError> {
+        let until_ns = self.cancel_cooldown_until_ns.load(Ordering::Acquire);
+        if until_ns == 0 {
+            return Ok(());
+        }
+        let now_ns = self.started_at.elapsed().as_nanos() as u64;
+        if now_ns < until_ns {
+            Err(AgentError::new(
+                ErrorCode::AbortedByUser,
+                "Cancelled by user (Esc / emergency abort)",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    pub fn clear_cancel_cooldown(&self) {
+        self.cancel_cooldown_until_ns.store(0, Ordering::Release);
     }
 
     pub fn check_not_aborted(&self, start_gen: u64) -> Result<(), AgentError> {
@@ -456,5 +482,22 @@ mod tests {
         assert_eq!(guard.current_mutation_seq(), 2);
         let t2 = guard.last_mutation_instant().unwrap();
         assert!(t2 >= t1);
+    }
+
+    #[test]
+    fn emergency_abort_activates_cancel_cooldown() {
+        let cfg = Arc::new(DaemonConfig::default());
+        let guard = SafetyGuard::new(cfg);
+        assert!(guard.check_not_in_cancel_cooldown().is_ok());
+
+        let now_ns = guard.started_at.elapsed().as_nanos() as u64;
+        guard
+            .cancel_cooldown_until_ns
+            .store(now_ns.saturating_add(4_000_000_000), Ordering::Release);
+        let err = guard.check_not_in_cancel_cooldown().unwrap_err();
+        assert_eq!(err.code, ErrorCode::AbortedByUser);
+
+        guard.clear_cancel_cooldown();
+        assert!(guard.check_not_in_cancel_cooldown().is_ok());
     }
 }

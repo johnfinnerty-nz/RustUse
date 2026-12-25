@@ -285,6 +285,9 @@ pub fn list_top_level_windows(guard: &SafetyGuard) -> Vec<WindowInfo> {
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
         }
+        if pid == std::process::id() {
+            continue;
+        }
         let (process_name, is_elevated) = proc_cache
             .entry(pid)
             .or_insert_with(|| guard.lookup_or_insert_pid(pid, query_process_name))
@@ -332,6 +335,13 @@ pub fn validate_root_hwnd_fast(hwnd: HWND, guard: &SafetyGuard) -> Result<(), Ag
     }
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let target = if root.0.is_null() { hwnd } else { root };
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(target, Some(&mut pid));
+    }
+    if pid == std::process::id() {
+        return Ok(());
+    }
     let target_u64 = target.0 as usize as u64;
     if let Some(cached) = guard.get_cached_hwnd_validation(target_u64) {
         return cached;

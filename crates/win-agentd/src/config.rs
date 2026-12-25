@@ -15,6 +15,8 @@ pub struct DaemonConfig {
     pub denied_processes: Vec<String>,
     pub denied_title_substrings: Vec<String>,
     pub redact_denied_in_full_capture: bool,
+    pub enable_overlay: bool,
+    pub enable_virtual_cursor: bool,
 }
 
 impl Default for DaemonConfig {
@@ -45,6 +47,8 @@ impl Default for DaemonConfig {
                 "credential manager".to_string(),
             ],
             redact_denied_in_full_capture: true,
+            enable_overlay: true,
+            enable_virtual_cursor: true,
         }
     }
 }

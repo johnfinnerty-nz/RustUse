@@ -4,6 +4,7 @@ use crate::cdp::CdpBridge;
 use crate::clipboard;
 use crate::events::EventBus;
 use crate::input;
+use crate::overlay::OverlayController;
 use crate::safety::SafetyGuard;
 use crate::uia::{UiaEngine, UiaPatternResult};
 use crate::win_ops;
@@ -21,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 pub struct EngineContext {
     pub guard: SafetyGuard,
+    pub overlay: OverlayController,
     pub capture: CaptureEngine,
     pub events: EventBus,
     pub apps: AppCatalog,
@@ -32,13 +34,15 @@ pub struct EngineContext {
 
 impl EngineContext {
     pub fn new(guard: SafetyGuard) -> Arc<Self> {
+        let overlay = OverlayController::start(guard.clone());
         let capture = CaptureEngine::new(guard.clone());
         let events = EventBus::start(guard.clone());
         let apps = AppCatalog::new();
-        let uia = UiaEngine::start(guard.clone());
+        let uia = UiaEngine::start(guard.clone(), overlay.clone());
         let cdp = CdpBridge::new(guard.config.cdp_ports.clone());
         Arc::new(Self {
             guard,
+            overlay,
             capture,
             events,
             apps,
@@ -58,6 +62,7 @@ impl EngineContext {
     }
 
     pub fn handle_observe(&self, mut req: ObserveRequest) -> Result<ToolExecutionOutput, AgentError> {
+        self.overlay.refresh_if_active();
         if req.max_edge == 0 && req.zoom_rect.is_none() {
             // Explicit 0 means native 1:1 resolution; keep 0.
         }
@@ -157,6 +162,7 @@ impl EngineContext {
     }
 
     pub fn handle_wait(&self, req: &WaitRequest, abort_gen: u64) -> Result<Value, AgentError> {
+        self.guard.check_not_in_cancel_cooldown()?;
         let timeout_ms = req.timeout_ms.clamp(20, 120_000);
         let timeout = Duration::from_millis(timeout_ms);
         let started = Instant::now();
@@ -265,17 +271,21 @@ impl EngineContext {
                 loop {
                     self.guard.check_not_aborted(abort_gen)?;
                     if let Some(detail) = win_ops::foreground_has_win32_caret() {
+                        let source = detail.get("source").cloned().unwrap_or(Value::Null);
                         return Ok(json!({
                             "ok": true,
                             "kind": "caret_ready",
+                            "source": source,
                             "waited_ms": started.elapsed().as_millis() as u64,
                             "caret": detail
                         }));
                     }
                     if let Ok(Some(detail)) = self.uia.focused_is_text_input() {
+                        let source = detail.get("source").cloned().unwrap_or(Value::Null);
                         return Ok(json!({
                             "ok": true,
                             "kind": "caret_ready",
+                            "source": source,
                             "waited_ms": started.elapsed().as_millis() as u64,
                             "caret": detail
                         }));
@@ -431,14 +441,14 @@ impl EngineContext {
                     "middle_click" => ("middle", 1),
                     _ => (step.button.as_deref().unwrap_or("left"), 1),
                 };
-                input::click_at(pt, btn, clicks, &self.guard)?;
+                input::click_at(pt, btn, clicks, &self.guard, Some(&self.overlay))?;
                 Ok(json!({ "virtual_point": pt, "button": btn, "clicks": clicks }))
             }
             "move" => {
                 let pt = resolve_xy(step.x, step.y)?.ok_or_else(|| {
                     AgentError::new(ErrorCode::InvalidArgument, "move requires x and y")
                 })?;
-                input::move_cursor(pt, &self.guard)?;
+                input::move_cursor(pt, &self.guard, Some(&self.overlay))?;
                 Ok(json!({ "virtual_point": pt }))
             }
             "drag" => {
@@ -451,7 +461,15 @@ impl EngineContext {
                 })?;
                 let dur = step.duration_ms.unwrap_or(16);
                 let btn = step.button.as_deref().unwrap_or("left");
-                input::drag_between(from, to, btn, dur, abort_gen, &self.guard)?;
+                input::drag_between(
+                    from,
+                    to,
+                    btn,
+                    dur,
+                    abort_gen,
+                    &self.guard,
+                    Some(&self.overlay),
+                )?;
                 Ok(json!({ "from": from, "to": to, "duration_ms": dur }))
             }
             "polyline" => {
@@ -467,20 +485,34 @@ impl EngineContext {
                 }
                 let dur = step.duration_ms.unwrap_or(0);
                 let btn = step.button.as_deref().unwrap_or("left");
-                input::polyline_stroke(&resolved, btn, dur, abort_gen, &self.guard)?;
+                input::polyline_stroke(
+                    &resolved,
+                    btn,
+                    dur,
+                    abort_gen,
+                    &self.guard,
+                    Some(&self.overlay),
+                )?;
                 Ok(json!({ "points": resolved.len(), "duration_ms": dur }))
             }
             "scroll" => {
                 let pt = resolve_xy(step.x, step.y)?;
                 let dx = step.delta_x.unwrap_or(0);
                 let dy = step.delta_y.unwrap_or(-3);
-                input::scroll_at(pt, dx, dy, &self.guard)?;
+                input::scroll_at(pt, dx, dy, &self.guard, Some(&self.overlay))?;
                 Ok(json!({ "virtual_point": pt, "delta_x": dx, "delta_y": dy }))
             }
             "type" => {
                 let pt = resolve_xy(step.x, step.y)?;
                 let txt = step.text.as_deref().unwrap_or("");
-                input::type_text(pt, txt, step.clear, step.press_enter, &self.guard)?;
+                input::type_text(
+                    pt,
+                    txt,
+                    step.clear,
+                    step.press_enter,
+                    &self.guard,
+                    Some(&self.overlay),
+                )?;
                 Ok(json!({ "chars": txt.chars().count(), "clear": step.clear, "press_enter": step.press_enter }))
             }
             "hotkey" => {
@@ -521,7 +553,14 @@ impl EngineContext {
                     UiaPatternResult::Done(val) => Ok(val),
                     UiaPatternResult::FallbackTypeAt { center } => {
                         let txt = step.text.as_deref().unwrap_or("");
-                        input::type_text(Some(center), txt, true, step.press_enter, &self.guard)?;
+                        input::type_text(
+                            Some(center),
+                            txt,
+                            true,
+                            step.press_enter,
+                            &self.guard,
+                            Some(&self.overlay),
+                        )?;
                         Ok(json!({
                             "ok": true,
                             "ref_id": rid,
@@ -530,7 +569,7 @@ impl EngineContext {
                         }))
                     }
                     UiaPatternResult::FallbackClickAt { center } => {
-                        input::click_at(center, "left", 1, &self.guard)?;
+                        input::click_at(center, "left", 1, &self.guard, Some(&self.overlay))?;
                         Ok(json!({
                             "ok": true,
                             "ref_id": rid,
@@ -652,6 +691,7 @@ impl EngineContext {
     }
 
     pub fn handle_act(&self, req: ActRequest) -> Result<ToolExecutionOutput, AgentError> {
+        self.guard.check_not_in_cancel_cooldown()?;
         let max_steps = self.guard.config.max_batch_steps;
         if req.steps.len() > max_steps {
             return Err(AgentError::new(
@@ -665,6 +705,7 @@ impl EngineContext {
             .lock()
             .map_err(|_| AgentError::new(ErrorCode::InternalError, "Action mutex poisoned"))?;
         let abort_gen = self.guard.current_abort_gen();
+        let _lease = self.overlay.begin_invocation(true);
 
         // Optional baseline hash capture before mutating if post-action dirty_crop or diff_only is requested
         let baseline_frame_id = if let Some(ref after) = req.after {
@@ -796,6 +837,13 @@ impl EngineContext {
     }
 
     pub fn handle_window(&self, req: &WindowRequest) -> Result<ToolExecutionOutput, AgentError> {
+        let _lease = if req.action == "list" {
+            self.overlay.refresh_if_active();
+            None
+        } else {
+            self.guard.check_not_in_cancel_cooldown()?;
+            Some(self.overlay.begin_invocation(false))
+        };
         let val = win_ops::execute_window_action(req, &self.guard)?;
         Ok(ToolExecutionOutput {
             summary_json: val,
@@ -804,7 +852,14 @@ impl EngineContext {
     }
 
     pub fn handle_app(&self, req: &AppRequest) -> Result<ToolExecutionOutput, AgentError> {
-        let val = self.apps.execute(req, &self.events)?;
+        let _lease = if req.action == "list_installed" {
+            self.overlay.refresh_if_active();
+            None
+        } else {
+            self.guard.check_not_in_cancel_cooldown()?;
+            Some(self.overlay.begin_invocation(false))
+        };
+        let val = self.apps.execute(req, &self.events, &self.guard)?;
         Ok(ToolExecutionOutput {
             summary_json: val,
             image: None,

@@ -228,9 +228,13 @@ def main() -> int:
         )
         caret_ms = (time.perf_counter() - t0) * 1000
         assert not err and caret_out.get("ok"), f"wait(caret_ready) failed: {caret_out}"
+        assert caret_out.get("source") in ("win32_caret", "uia_focused"), (
+            f"expected top-level source in caret_ready response: {caret_out}"
+        )
+        assert caret_out.get("source") == caret_out["caret"]["source"]
         print(
             f"[PASS] wait(caret_ready): {caret_ms:.2f} ms "
-            f"(source={caret_out['caret']['source']})"
+            f"(source={caret_out['source']})"
         )
 
         # 4. Single-turn QuickJS-NG `run_script` mutating UIA controls in a loop
@@ -318,6 +322,12 @@ def main() -> int:
             f"[PASS] Sensitive-window denylist & pixel redaction: DENIED_SENSITIVE_WINDOW enforced, "
             f"full-desktop capture redacted {full_obs['redacted_windows']} sensitive window(s)"
         )
+
+        # Verify WinAgent's own overlay HWNDs never leak into window(action='list')
+        win_list, _, list_err = client.call_tool("window", {"action": "list"})
+        assert not list_err and win_list["ok"]
+        leaked = [w for w in win_list["windows"] if w.get("title", "").startswith("RustUse ")]
+        assert not leaked, f"Overlay window leaked into window list: {leaked}"
 
         # Close clean harness window via WinAgent
         close_out, _, close_err = client.call_tool(

@@ -9,6 +9,7 @@ mod events;
 mod executor;
 mod input;
 mod ipc;
+mod overlay;
 mod repl;
 mod safety;
 mod timing;

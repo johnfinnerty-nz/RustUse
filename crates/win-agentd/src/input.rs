@@ -1,4 +1,5 @@
 use crate::clipboard;
+use crate::overlay::OverlayController;
 use crate::safety::SafetyGuard;
 use crate::timing;
 use crate::win_ops::{validate_foreground_fast, validate_point_fast, virtual_desktop_rect};
@@ -79,10 +80,18 @@ fn button_flags(button: &str) -> Result<(MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS), 
     }
 }
 
-pub fn move_cursor(pt: PointI32, guard: &SafetyGuard) -> Result<(), AgentError> {
+pub fn move_cursor(
+    pt: PointI32,
+    guard: &SafetyGuard,
+    overlay: Option<&OverlayController>,
+) -> Result<(), AgentError> {
     validate_point_target(pt, guard)?;
     let vdesk = virtual_desktop_rect();
-    send_inputs(&[make_mouse_abs_on(pt, vdesk, MOUSE_EVENT_FLAGS(0), 0)])
+    send_inputs(&[make_mouse_abs_on(pt, vdesk, MOUSE_EVENT_FLAGS(0), 0)])?;
+    if let Some(ov) = overlay {
+        ov.notify_agent_cursor(pt, false, false, true, true);
+    }
+    Ok(())
 }
 
 pub fn click_at(
@@ -90,11 +99,16 @@ pub fn click_at(
     button: &str,
     clicks: u32,
     guard: &SafetyGuard,
+    overlay: Option<&OverlayController>,
 ) -> Result<(), AgentError> {
     validate_point_target(pt, guard)?;
     let vdesk = virtual_desktop_rect();
     if clicks == 0 {
-        return send_inputs(&[make_mouse_abs_on(pt, vdesk, MOUSE_EVENT_FLAGS(0), 0)]);
+        send_inputs(&[make_mouse_abs_on(pt, vdesk, MOUSE_EVENT_FLAGS(0), 0)])?;
+        if let Some(ov) = overlay {
+            ov.notify_agent_cursor(pt, false, false, true, true);
+        }
+        return Ok(());
     }
     let (down, up) = button_flags(button)?;
     for i in 0..clicks {
@@ -107,6 +121,9 @@ pub fn click_at(
             timing::sleep_precise_ms(10);
         }
     }
+    if let Some(ov) = overlay {
+        ov.notify_agent_cursor(pt, true, false, true, false);
+    }
     guard.bump_mutation_seq();
     Ok(())
 }
@@ -118,6 +135,7 @@ pub fn drag_between(
     duration_ms: u64,
     abort_gen: u64,
     guard: &SafetyGuard,
+    overlay: Option<&OverlayController>,
 ) -> Result<(), AgentError> {
     validate_point_target(from, guard)?;
     validate_point_target(to, guard)?;
@@ -128,6 +146,9 @@ pub fn drag_between(
         make_mouse_abs_on(from, vdesk, MOUSE_EVENT_FLAGS(0), 0),
         make_mouse_abs_on(from, vdesk, down, 0),
     ])?;
+    if let Some(ov) = overlay {
+        ov.notify_agent_cursor(from, true, true, true, false);
+    }
 
     if duration_ms == 0 {
         // Zero-sleep fast drag: emit interpolated moves in one atomic SendInput call
@@ -155,6 +176,9 @@ pub fn drag_between(
         send_inputs(&batch)?;
         thread::yield_now();
         send_inputs(&[make_mouse_abs_on(to, vdesk, up, 0)])?;
+        if let Some(ov) = overlay {
+            ov.notify_agent_cursor(to, false, false, true, false);
+        }
         guard.bump_mutation_seq();
         return Ok(());
     }
@@ -167,6 +191,9 @@ pub fn drag_between(
     for i in 1..=steps {
         if let Err(e) = guard.check_not_aborted(abort_gen) {
             let _ = send_inputs(&[make_mouse_abs_on(to, vdesk, up, 0)]);
+            if let Some(ov) = overlay {
+                ov.notify_agent_cursor(to, false, false, true, false);
+            }
             return Err(e);
         }
         let t = i as f64 / steps as f64;
@@ -175,13 +202,22 @@ pub fn drag_between(
             y: from.y + ((to.y - from.y) as f64 * t).round() as i32,
         };
         send_inputs(&[make_mouse_abs_on(cur, vdesk, MOUSE_EVENT_FLAGS(0), 0)])?;
+        if let Some(ov) = overlay {
+            ov.notify_agent_cursor(cur, false, true, true, false);
+        }
         if let Err(e) = timing::sleep_precise_abortable(step_ms, abort_gen, guard) {
             let _ = send_inputs(&[make_mouse_abs_on(to, vdesk, up, 0)]);
+            if let Some(ov) = overlay {
+                ov.notify_agent_cursor(to, false, false, true, false);
+            }
             return Err(e);
         }
     }
 
     send_inputs(&[make_mouse_abs_on(to, vdesk, up, 0)])?;
+    if let Some(ov) = overlay {
+        ov.notify_agent_cursor(to, false, false, true, false);
+    }
     guard.bump_mutation_seq();
     Ok(())
 }
@@ -192,6 +228,7 @@ pub fn polyline_stroke(
     duration_ms: u64,
     abort_gen: u64,
     guard: &SafetyGuard,
+    overlay: Option<&OverlayController>,
 ) -> Result<(), AgentError> {
     if points.len() < 2 {
         return Err(AgentError::new(
@@ -213,12 +250,18 @@ pub fn polyline_stroke(
         make_mouse_abs_on(first, vdesk, MOUSE_EVENT_FLAGS(0), 0),
         make_mouse_abs_on(first, vdesk, down, 0),
     ])?;
+    if let Some(ov) = overlay {
+        ov.notify_agent_cursor(first, true, true, true, false);
+    }
 
     let tail = &points[1..];
     if duration_ms == 0 {
         for chunk in tail.chunks(32) {
             if let Err(e) = guard.check_not_aborted(abort_gen) {
                 let _ = send_inputs(&[make_mouse_abs_on(last, vdesk, up, 0)]);
+                if let Some(ov) = overlay {
+                    ov.notify_agent_cursor(last, false, false, true, false);
+                }
                 return Err(e);
             }
             thread::yield_now();
@@ -227,9 +270,17 @@ pub fn polyline_stroke(
                 .map(|&p| make_mouse_abs_on(p, vdesk, MOUSE_EVENT_FLAGS(0), 0))
                 .collect();
             send_inputs(&batch)?;
+            if let Some(ov) = overlay {
+                if let Some(&end_p) = chunk.last() {
+                    ov.notify_agent_cursor(end_p, false, true, true, false);
+                }
+            }
         }
         thread::yield_now();
         send_inputs(&[make_mouse_abs_on(last, vdesk, up, 0)])?;
+        if let Some(ov) = overlay {
+            ov.notify_agent_cursor(last, false, false, true, false);
+        }
         guard.bump_mutation_seq();
         return Ok(());
     }
@@ -239,15 +290,27 @@ pub fn polyline_stroke(
     for &p in tail {
         if let Err(e) = guard.check_not_aborted(abort_gen) {
             let _ = send_inputs(&[make_mouse_abs_on(last, vdesk, up, 0)]);
+            if let Some(ov) = overlay {
+                ov.notify_agent_cursor(last, false, false, true, false);
+            }
             return Err(e);
         }
         send_inputs(&[make_mouse_abs_on(p, vdesk, MOUSE_EVENT_FLAGS(0), 0)])?;
+        if let Some(ov) = overlay {
+            ov.notify_agent_cursor(p, false, true, true, false);
+        }
         if let Err(e) = timing::sleep_precise_abortable(per_pt_ms, abort_gen, guard) {
             let _ = send_inputs(&[make_mouse_abs_on(last, vdesk, up, 0)]);
+            if let Some(ov) = overlay {
+                ov.notify_agent_cursor(last, false, false, true, false);
+            }
             return Err(e);
         }
     }
     send_inputs(&[make_mouse_abs_on(last, vdesk, up, 0)])?;
+    if let Some(ov) = overlay {
+        ov.notify_agent_cursor(last, false, false, true, false);
+    }
     guard.bump_mutation_seq();
     Ok(())
 }
@@ -257,9 +320,13 @@ pub fn scroll_at(
     delta_x: i32,
     delta_y: i32,
     guard: &SafetyGuard,
+    overlay: Option<&OverlayController>,
 ) -> Result<(), AgentError> {
     if let Some(p) = pt {
-        move_cursor(p, guard)?;
+        move_cursor(p, guard, overlay)?;
+        if let Some(ov) = overlay {
+            ov.notify_agent_cursor(p, true, false, true, false);
+        }
     } else {
         validate_foreground_target(guard)?;
     }
@@ -504,9 +571,10 @@ pub fn type_text(
     clear: bool,
     press_enter: bool,
     guard: &SafetyGuard,
+    overlay: Option<&OverlayController>,
 ) -> Result<(), AgentError> {
     if let Some(p) = pt {
-        click_at(p, "left", 1, guard)?;
+        click_at(p, "left", 1, guard, overlay)?;
         timing::sleep_precise_ms(10);
     } else {
         validate_foreground_target(guard)?;

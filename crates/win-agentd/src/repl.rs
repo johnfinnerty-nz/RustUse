@@ -281,7 +281,7 @@ fn create_sandboxed_session(engine: Arc<EngineContext>) -> Result<JsSession, Age
                         x: x.round() as i32,
                         y: y.round() as i32,
                     };
-                    input::click_at(pt, &button, clicks, &eng_click.guard)
+                    input::click_at(pt, &button, clicks, &eng_click.guard, Some(&eng_click.overlay))
                 });
                 encode_fast_err(res)
             },
@@ -299,7 +299,7 @@ fn create_sandboxed_session(engine: Arc<EngineContext>) -> Result<JsSession, Age
                     x: x.round() as i32,
                     y: y.round() as i32,
                 };
-                input::move_cursor(pt, &eng_move.guard)
+                input::move_cursor(pt, &eng_move.guard, Some(&eng_move.overlay))
             });
             encode_fast_err(res)
         })
@@ -323,7 +323,15 @@ fn create_sandboxed_session(engine: Arc<EngineContext>) -> Result<JsSession, Age
                         y: y2.round() as i32,
                     };
                     let dur = duration_ms.max(0.0).round() as u64;
-                    input::drag_between(from, to, &button, dur, abort_gen, &eng_drag.guard)
+                    input::drag_between(
+                        from,
+                        to,
+                        &button,
+                        dur,
+                        abort_gen,
+                        &eng_drag.guard,
+                        Some(&eng_drag.overlay),
+                    )
                 });
                 encode_fast_err(res)
             },
@@ -607,10 +615,12 @@ fn execute_script_in_sessions(
     engine: &Arc<EngineContext>,
     req: RunScriptRequest,
 ) -> Result<ToolExecutionOutput, AgentError> {
+    engine.guard.check_not_in_cancel_cooldown()?;
     let _action_guard = engine
         .action_lock
         .lock()
         .map_err(|_| AgentError::new(ErrorCode::InternalError, "Action mutex poisoned"))?;
+    let _lease = engine.overlay.begin_invocation(true);
 
     let session_key = if req.session_id.trim().is_empty() {
         "default".to_string()

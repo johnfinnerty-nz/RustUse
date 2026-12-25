@@ -1,5 +1,6 @@
 #![allow(non_upper_case_globals)]
 
+use crate::overlay::OverlayController;
 use crate::safety::SafetyGuard;
 use crate::win_ops::{get_window_class, inspect_single_window, resolve_target_window};
 use std::collections::HashMap;
@@ -79,12 +80,12 @@ pub struct UiaEngine {
 }
 
 impl UiaEngine {
-    pub fn start(guard: SafetyGuard) -> Self {
+    pub fn start(guard: SafetyGuard, overlay: OverlayController) -> Self {
         let (tx, rx) = mpsc::channel::<UiaCommand>();
         let worker_guard = guard.clone();
         std::thread::Builder::new()
             .name("win-agent-uia-mta".to_string())
-            .spawn(move || run_uia_mta_worker(rx, worker_guard))
+            .spawn(move || run_uia_mta_worker(rx, worker_guard, overlay))
             .expect("failed to spawn MTA UIA worker thread");
         Self { tx, guard }
     }
@@ -193,6 +194,7 @@ struct UiaWorkerState {
     refs: HashMap<String, StoredRef>,
     ref_order: Vec<String>,
     guard: SafetyGuard,
+    overlay: OverlayController,
 }
 
 fn create_uia_instance() -> Result<IUIAutomation, String> {
@@ -978,7 +980,11 @@ impl UiaWorkerState {
     }
 }
 
-fn run_uia_mta_worker(rx: mpsc::Receiver<UiaCommand>, guard: SafetyGuard) {
+fn run_uia_mta_worker(
+    rx: mpsc::Receiver<UiaCommand>,
+    guard: SafetyGuard,
+    overlay: OverlayController,
+) {
     let uia = match create_uia_instance() {
         Ok(u) => u,
         Err(e) => {
@@ -1002,6 +1008,7 @@ fn run_uia_mta_worker(rx: mpsc::Receiver<UiaCommand>, guard: SafetyGuard) {
         refs: HashMap::with_capacity(512),
         ref_order: Vec::with_capacity(512),
         guard,
+        overlay,
     };
 
     while let Ok(cmd) = rx.recv() {
@@ -1036,9 +1043,13 @@ fn run_uia_mta_worker(rx: mpsc::Receiver<UiaCommand>, guard: SafetyGuard) {
                 delta_y,
                 reply,
             } => {
+                let target_center = state.refs.get(&ref_id).map(|s| s.center);
                 let res = state.execute_pattern_op(&op, &ref_id, text.as_deref(), delta_x, delta_y);
                 if matches!(res, Ok(UiaPatternResult::Done(_))) {
                     state.guard.bump_mutation_seq();
+                    if let Some(c) = target_center {
+                        state.overlay.notify_agent_cursor(c, true, false, false, false);
+                    }
                 }
                 let _ = reply.send(res);
             }
