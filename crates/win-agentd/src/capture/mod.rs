@@ -139,7 +139,12 @@ impl CaptureEngine {
 
                 let h_isize = win.hwnd as isize;
                 let dpi = window_dpi(HWND(h_isize as *mut _));
-                match self.wgc.capture_target(WgcTarget::Window(h_isize), win.rect) {
+                let min_mut = self.guard.current_mutation_seq();
+                let last_mut = self.guard.last_mutation_instant();
+                match self
+                    .wgc
+                    .capture_target_fresh(WgcTarget::Window(h_isize), win.rect, min_mut, last_mut)
+                {
                     // WGC CreateForWindow captures only this already-validated non-denied HWND surface.
                     Ok(frame) => Ok((frame, dpi, Vec::new())),
                     Err(e) => {
@@ -164,10 +169,14 @@ impl CaptureEngine {
                         return Ok((frame, disp.dpi, denied_rects));
                     }
                 }
-                match self
-                    .wgc
-                    .capture_target(WgcTarget::Monitor(disp.hmonitor), disp.rect)
-                {
+                let min_mut = self.guard.current_mutation_seq();
+                let last_mut = self.guard.last_mutation_instant();
+                match self.wgc.capture_target_fresh(
+                    WgcTarget::Monitor(disp.hmonitor),
+                    disp.rect,
+                    min_mut,
+                    last_mut,
+                ) {
                     Ok(frame) => Ok((frame, disp.dpi, denied_rects)),
                     Err(e) => {
                         if !self.prefer_dxgi {
@@ -198,7 +207,14 @@ impl CaptureEngine {
                 let displays = list_displays();
                 if displays.len() == 1 {
                     let d = &displays[0];
-                    if let Ok(frame) = self.wgc.capture_target(WgcTarget::Monitor(d.hmonitor), d.rect) {
+                    let min_mut = self.guard.current_mutation_seq();
+                    let last_mut = self.guard.last_mutation_instant();
+                    if let Ok(frame) = self.wgc.capture_target_fresh(
+                        WgcTarget::Monitor(d.hmonitor),
+                        d.rect,
+                        min_mut,
+                        last_mut,
+                    ) {
                         return Ok((frame, d.dpi, denied_rects));
                     }
                 }
@@ -211,17 +227,27 @@ impl CaptureEngine {
 
     pub fn sample_pixel(&self, pt: PointI32) -> Result<serde_json::Value, AgentError> {
         validate_point_fast(pt, &self.guard)?;
+        let min_mut = self.guard.current_mutation_seq();
+        let last_mut = self.guard.last_mutation_instant();
         let (r, g, b) = if let Some(win) = active_window_info(&self.guard) {
             if !win.is_denied
                 && win.state != "minimized"
                 && win.rect.contains_point(pt)
             {
-                if let Ok(raw) = self.wgc.capture_target(WgcTarget::Window(win.hwnd as isize), win.rect) {
-                    let lx = (pt.x - win.rect.left).clamp(0, raw.width.saturating_sub(1) as i32) as usize;
-                    let ly = (pt.y - win.rect.top).clamp(0, raw.height.saturating_sub(1) as i32) as usize;
-                    let off = (ly * raw.width as usize + lx) * 4;
-                    if off + 2 < raw.bgra.len() {
-                        (raw.bgra[off + 2], raw.bgra[off + 1], raw.bgra[off])
+                let local = RectI32::new(
+                    pt.x - win.rect.left,
+                    pt.y - win.rect.top,
+                    pt.x - win.rect.left + 1,
+                    pt.y - win.rect.top + 1,
+                );
+                if let Ok((px, _, _)) = self.wgc.capture_subrect_fresh(
+                    WgcTarget::Window(win.hwnd as isize),
+                    local,
+                    min_mut,
+                    last_mut,
+                ) {
+                    if px.len() >= 3 {
+                        (px[2], px[1], px[0])
                     } else {
                         (0, 0, 0)
                     }
@@ -265,22 +291,27 @@ impl CaptureEngine {
             }
         }
 
+        let min_mut = self.guard.current_mutation_seq();
+        let last_mut = self.guard.last_mutation_instant();
         let (pixels, w, h) = if let Some(win) = active_window_info(&self.guard) {
             if !win.is_denied
                 && win.state != "minimized"
                 && win.rect.contains_point(PointI32 { x: rect.left, y: rect.top })
                 && win.rect.contains_point(PointI32 { x: rect.right - 1, y: rect.bottom - 1 })
             {
-                match self.wgc.capture_target(WgcTarget::Window(win.hwnd as isize), win.rect) {
-                    Ok(raw) => {
-                        let local = RectI32::new(
-                            rect.left - win.rect.left,
-                            rect.top - win.rect.top,
-                            rect.right - win.rect.left,
-                            rect.bottom - win.rect.top,
-                        );
-                        crop_bgra(&raw.bgra, raw.width, raw.height, local)?
-                    }
+                let local = RectI32::new(
+                    rect.left - win.rect.left,
+                    rect.top - win.rect.top,
+                    rect.right - win.rect.left,
+                    rect.bottom - win.rect.top,
+                );
+                match self.wgc.capture_subrect_fresh(
+                    WgcTarget::Window(win.hwnd as isize),
+                    local,
+                    min_mut,
+                    last_mut,
+                ) {
+                    Ok(sub) => sub,
                     Err(_) => {
                         let gdi = capture_virtual_rect_gdi(rect)?;
                         (Arc::try_unwrap(gdi.bgra).unwrap_or_else(|a| (*a).clone()), gdi.width, gdi.height)

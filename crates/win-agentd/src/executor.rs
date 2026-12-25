@@ -137,7 +137,14 @@ impl EngineContext {
         }
         if let Some(uia_els) = uia_elements {
             summary["uia_count"] = json!(uia_els.len());
-            summary["uia_elements"] = json!(uia_els);
+            if req.uia_format.eq_ignore_ascii_case("json") {
+                summary["uia_format"] = json!("json");
+                summary["uia_elements"] = json!(uia_els);
+            } else {
+                summary["uia_format"] = json!("compact");
+                summary["uia_schema"] = json!(win_agent_proto::UIA_COMPACT_SCHEMA);
+                summary["uia_compact"] = json!(win_agent_proto::format_uia_compact(&uia_els));
+            }
         }
         if let Some(cdp_val) = cdp_tabs {
             summary["cdp"] = cdp_val;
@@ -252,6 +259,40 @@ impl EngineContext {
                     "waited_ms": started.elapsed().as_millis() as u64,
                     "event": ev
                 }))
+            }
+            "caret_ready" => {
+                let deadline = Instant::now() + timeout;
+                loop {
+                    self.guard.check_not_aborted(abort_gen)?;
+                    if let Some(detail) = win_ops::foreground_has_win32_caret() {
+                        return Ok(json!({
+                            "ok": true,
+                            "kind": "caret_ready",
+                            "waited_ms": started.elapsed().as_millis() as u64,
+                            "caret": detail
+                        }));
+                    }
+                    if let Ok(Some(detail)) = self.uia.focused_is_text_input() {
+                        return Ok(json!({
+                            "ok": true,
+                            "kind": "caret_ready",
+                            "waited_ms": started.elapsed().as_millis() as u64,
+                            "caret": detail
+                        }));
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(AgentError::new(
+                            ErrorCode::Timeout,
+                            format!("Timed out after {timeout_ms} ms waiting for text caret or focused text input"),
+                        ));
+                    }
+                    let seq = self.events.current_seq();
+                    let rem = (deadline - now).min(Duration::from_millis(16));
+                    let _ = self.events.wait_for_predicate(seq, rem, abort_gen, |ev| {
+                        matches!(ev.kind, "focus_changed" | "foreground")
+                    });
+                }
             }
             "screen_changed" => {
                 let (changed, waited_ms) = self.capture.wait_for_quiescence(
@@ -536,12 +577,7 @@ impl EngineContext {
             }
             "sleep_ms" => {
                 let ms = step.duration_ms.unwrap_or(50).min(10_000);
-                let end = Instant::now() + Duration::from_millis(ms);
-                while Instant::now() < end {
-                    self.guard.check_not_aborted(abort_gen)?;
-                    let rem = (end - Instant::now()).min(Duration::from_millis(25));
-                    thread::sleep(rem);
-                }
+                crate::timing::sleep_precise_abortable(ms, abort_gen, &self.guard)?;
                 Ok(json!({ "slept_ms": ms }))
             }
             "cdp_attach" => {
@@ -722,6 +758,7 @@ impl EngineContext {
                     scope: scope.to_string(),
                     vision: true,
                     uia: after.uia,
+                    uia_format: after.uia_format.unwrap_or_else(|| "compact".to_string()),
                     windows: false,
                     max_edge: after.max_edge.unwrap_or(self.guard.config.default_max_edge),
                     format: after.format.unwrap_or_else(|| "jpeg".to_string()),

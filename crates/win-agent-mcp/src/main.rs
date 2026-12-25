@@ -23,10 +23,11 @@ use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{PCWSTR, PWSTR};
 
 const SERVER_INSTRUCTIONS: &str = "WinAgent high-speed Windows computer-use engine. \
-Prefer `observe` (active_window JPEG with frame_id) and collapse multi-step UI sequences into a single `act` batch \
+Prefer `observe` (active_window JPEG with frame_id; `uia=true` defaults to compact tabular `uia_compact` output, pass `uia_format='json'` for nested objects) \
+and collapse multi-step UI sequences into a single `act` batch \
 (with `after: { capture: \"active_window\", wait_settle_ms: 100 }`) or a stateful `run_script` JS call (`desk` + `cdp` APIs) \
-to avoid extra round-trips. In `run_script`, prefer `screen.pixel` / `screen.sampleRect` for fast in-script checks instead of extra screenshot turns, \
-`duration_ms: 0` or `input.polyline` for fast drawing/drags, and `clipboard.setImage` / `clipboard(action='set_image')` + `ctrl+v` for instant PNG pasting. \
+to avoid extra round-trips. In `run_script`, prefer `wait.caretReady()` before `input.type`, `screen.pixel` / `screen.sampleRect` for fast in-script checks instead of extra screenshot turns, \
+`duration_ms: 0` or high-res paced drags (`input.drag` / `input.polyline`), and `clipboard.pasteImage(path)` (`clipboard(action='set_image')` + `ctrl+v`) for instant PNG pasting. \
 Pass coordinates in the returned image's pixel space alongside `frame_id`.";
 
 fn current_user_sid() -> String {
@@ -247,6 +248,7 @@ fn tool_definitions() -> Value {
                     "display": { "type": "integer", "description": "Zero-based display index when scope='display'." },
                     "vision": { "type": "boolean", "description": "Include captured image (default: true)." },
                     "uia": { "type": "boolean", "description": "Include fast single-IPC UIA interactive/scrollable controls with live ref_ids (default: false)." },
+                    "uia_format": { "type": "string", "enum": ["compact", "json"], "description": "UIA output format when uia=true (default: compact tabular text; pass json for full nested objects)." },
                     "uia_max_elements": { "type": "integer", "description": "Max UIA elements to return (default: 300)." },
                     "windows": { "type": "boolean", "description": "Include top-level visible window inventory (default: true)." },
                     "cdp_tabs": { "type": "boolean", "description": "Include open Chrome/Edge CDP tabs when remote debugging is active (default: false)." },
@@ -311,6 +313,7 @@ fn tool_definitions() -> Value {
                             "wait_settle_ms": { "type": "integer", "description": "Pixel quiescence window in ms (default: 100)." },
                             "max_wait_ms": { "type": "integer", "description": "Max settle wait in ms (default: 800)." },
                             "uia": { "type": "boolean" },
+                            "uia_format": { "type": "string", "enum": ["compact", "json"], "description": "UIA output format when uia=true (default: compact)." },
                             "diff_only": { "type": "boolean" },
                             "max_edge": { "type": "integer" },
                             "format": { "type": "string", "enum": ["jpeg", "png"] },
@@ -343,7 +346,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["kind"],
                 "properties": {
-                    "kind": { "type": "string", "enum": ["active_window", "window_opened", "focus_changed", "screen_changed", "screen_settled", "uia_match", "cdp_selector"] },
+                    "kind": { "type": "string", "enum": ["active_window", "window_opened", "focus_changed", "caret_ready", "screen_changed", "screen_settled", "uia_match", "cdp_selector"] },
                     "match_text": { "type": "string", "description": "Substring or CSS selector to match." },
                     "window_title": { "type": "string", "description": "Optional window title filter." },
                     "role": { "type": "string", "description": "Optional UIA role filter when kind='uia_match'." },

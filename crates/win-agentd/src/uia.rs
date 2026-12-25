@@ -25,7 +25,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_ExpandCollapsePatternId,
     UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
     UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
-    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_IsTextEditPatternAvailablePropertyId,
+    UIA_IsTextPatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId,
+    UIA_LegacyIAccessiblePatternId,
     UIA_ListItemControlTypeId, UIA_LocalizedControlTypePropertyId, UIA_MenuItemControlTypeId,
     UIA_NamePropertyId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
     UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
@@ -56,6 +58,9 @@ enum UiaCommand {
         text: Option<String>,
         role: Option<String>,
         reply: Sender<Result<Option<UiaElementInfo>, AgentError>>,
+    },
+    CheckFocusedTextInput {
+        reply: Sender<Result<Option<serde_json::Value>, AgentError>>,
     },
     PatternOp {
         op: String,
@@ -133,6 +138,16 @@ impl UiaEngine {
                 role,
                 reply: reply_tx,
             })
+            .map_err(|_| AgentError::new(ErrorCode::InternalError, "UIA worker channel closed"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| AgentError::new(ErrorCode::InternalError, "UIA worker dropped response"))?
+    }
+
+    pub fn focused_is_text_input(&self) -> Result<Option<serde_json::Value>, AgentError> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(UiaCommand::CheckFocusedTextInput { reply: reply_tx })
             .map_err(|_| AgentError::new(ErrorCode::InternalError, "UIA worker channel closed"))?;
         reply_rx
             .recv()
@@ -689,6 +704,59 @@ impl UiaWorkerState {
         }
     }
 
+    fn check_focused_text_input(&self) -> Result<Option<serde_json::Value>, AgentError> {
+        unsafe {
+            let Ok(el) = self.uia.GetFocusedElement() else {
+                return Ok(None);
+            };
+            let ct_id = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
+            let ct = windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID(ct_id);
+            let (role, _) = role_for_control_type(ct_id);
+
+            let value_readonly = el
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()
+                .and_then(|vp| vp.CurrentIsReadOnly().ok())
+                .map(|b| b.as_bool());
+            if value_readonly == Some(true) {
+                return Ok(None);
+            }
+
+            let prop_bool = |pid| -> bool {
+                el.GetCurrentPropertyValue(pid)
+                    .ok()
+                    .and_then(|v| bool::try_from(&v).ok())
+                    .unwrap_or(false)
+            };
+            let has_text_edit = prop_bool(UIA_IsTextEditPatternAvailablePropertyId);
+            let has_text_pattern = prop_bool(UIA_IsTextPatternAvailablePropertyId);
+            let has_value_pattern = prop_bool(UIA_IsValuePatternAvailablePropertyId);
+
+            let is_ready = ct == UIA_EditControlTypeId
+                || has_text_edit
+                || (ct == UIA_ComboBoxControlTypeId && value_readonly == Some(false))
+                || (has_text_pattern && has_value_pattern && value_readonly == Some(false));
+            if !is_ready {
+                return Ok(None);
+            }
+
+            let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+            let auto_id = el
+                .CurrentAutomationId()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+
+            Ok(Some(serde_json::json!({
+                "source": "uia_focused",
+                "role": role,
+                "name": name.trim(),
+                "automation_id": auto_id,
+                "has_text_edit_pattern": has_text_edit,
+                "has_text_pattern": has_text_pattern
+            })))
+        }
+    }
+
     fn execute_pattern_op(
         &mut self,
         op: &str,
@@ -956,6 +1024,10 @@ fn run_uia_mta_worker(rx: mpsc::Receiver<UiaCommand>, guard: SafetyGuard) {
                 let res = state.match_hwnd(hwnd, text.as_deref(), role.as_deref());
                 let _ = reply.send(res);
             }
+            UiaCommand::CheckFocusedTextInput { reply } => {
+                let res = state.check_focused_text_input();
+                let _ = reply.send(res);
+            }
             UiaCommand::PatternOp {
                 op,
                 ref_id,
@@ -965,6 +1037,9 @@ fn run_uia_mta_worker(rx: mpsc::Receiver<UiaCommand>, guard: SafetyGuard) {
                 reply,
             } => {
                 let res = state.execute_pattern_op(&op, &ref_id, text.as_deref(), delta_x, delta_y);
+                if matches!(res, Ok(UiaPatternResult::Done(_))) {
+                    state.guard.bump_mutation_seq();
+                }
                 let _ = reply.send(res);
             }
         }

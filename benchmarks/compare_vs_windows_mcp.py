@@ -248,10 +248,10 @@ def main() -> int:
         zoom_ms = (time.perf_counter() - t0) * 1000
         assert not err and len(zoom_imgs) == 1 and zoom_imgs[0]["mimeType"] == "image/png"
 
-        # Active-window UIA discovery
+        # Active-window UIA discovery (compare default compact vs json size)
         uia_samples = []
         uia_count = 0
-        uia_bytes = 0
+        uia_compact_bytes = 0
         for _ in range(3):
             t0 = time.perf_counter()
             uia_summary, _, err = client.call_tool(
@@ -259,9 +259,22 @@ def main() -> int:
                 {"scope": "active_window", "vision": False, "uia": True, "windows": False},
             )
             uia_samples.append((time.perf_counter() - t0) * 1000)
-            assert not err
+            assert not err and uia_summary.get("uia_format") == "compact"
             uia_count = uia_summary.get("uia_count", 0)
-            uia_bytes = len(json.dumps(uia_summary.get("uia_elements", [])))
+            uia_compact_bytes = len(uia_summary.get("uia_compact", "").encode("utf-8"))
+
+        uia_json_summary, _, err = client.call_tool(
+            "observe",
+            {
+                "scope": "active_window",
+                "vision": False,
+                "uia": True,
+                "uia_format": "json",
+                "windows": False,
+            },
+        )
+        assert not err and uia_json_summary.get("uia_format") == "json"
+        uia_json_bytes = len(json.dumps(uia_json_summary.get("uia_elements", [])).encode("utf-8"))
 
         # 3. QuickJS-NG stateful REPL + safety tests
         t0 = time.perf_counter()
@@ -305,24 +318,53 @@ def main() -> int:
         fast_loop_ms = (time.perf_counter() - t0) * 1000
         assert not err and fast_loop["actions_used"] == 100, f"fast_loop failed: {fast_loop}"
 
-        # In-script screen.pixel and screen.sampleRect self-verification
+        # In-script screen.pixel (5 calls median) and screen.sampleRect self-verification
         sx = active_rect["left"] + 40 if active_rect else 100
         sy = active_rect["top"] + 40 if active_rect else 100
+        pixel_samples = []
+        px_hex = "#000000"
+        for _ in range(5):
+            t0 = time.perf_counter()
+            px_out, _, err = client.call_tool(
+                "run_script",
+                {
+                    "session_id": "bench",
+                    "code": f"return screen.pixel({sx}, {sy});",
+                },
+            )
+            pixel_samples.append((time.perf_counter() - t0) * 1000)
+            assert not err and px_out["result"]["hex"].startswith("#"), f"pixel failed: {px_out}"
+            px_hex = px_out["result"]["hex"]
+        pixel_med_ms = median_ms(pixel_samples)
+
         t0 = time.perf_counter()
         sample_out, _, err = client.call_tool(
             "run_script",
             {
                 "session_id": "bench",
-                "code": f"""
-                    const px = screen.pixel({sx}, {sy});
-                    const st = screen.sampleRect([{sx}, {sy}, {sx + 120}, {sy + 80}]);
-                    return {{ px, st }};
+                "code": f"return screen.sampleRect([{sx}, {sy}, {sx + 120}, {sy + 80}]);",
+            },
+        )
+        sample_rect_ms = (time.perf_counter() - t0) * 1000
+        assert not err and sample_out["result"]["width"] == 120, f"sampleRect failed: {sample_out}"
+
+        # High-resolution input.sleep(4) timing check (beats 15.6 ms system quantum)
+        sleep_out, _, err = client.call_tool(
+            "run_script",
+            {
+                "session_id": "bench",
+                "code": """
+                    input.sleep(1);
+                    const t0 = Date.now();
+                    for (let i = 0; i < 10; i++) {
+                        input.sleep(4);
+                    }
+                    return { avgMs: (Date.now() - t0) / 10.0 };
                 """,
             },
         )
-        sample_ms = (time.perf_counter() - t0) * 1000
-        assert not err and sample_out["result"]["px"]["hex"].startswith("#"), f"sample failed: {sample_out}"
-        assert sample_out["result"]["st"]["width"] == 120, f"sampleRect failed: {sample_out}"
+        assert not err, f"sleep benchmark failed: {sleep_out}"
+        sleep_avg_ms = float(sleep_out["result"]["avgMs"])
 
         # Timeout interrupt test on while(true){}
         _, _, timeout_is_err = client.call_tool(
@@ -413,19 +455,26 @@ def main() -> int:
         wa_obs_ms = median_ms(obs_active_samples)
         wa_uia_ms = median_ms(uia_samples)
 
+        ratio_str = (
+            f"{uia_json_bytes / max(uia_compact_bytes, 1):.1f}x smaller"
+            if uia_compact_bytes > 0
+            else "0 B"
+        )
         print(f"\n=== BENCHMARK RESULTS (vs {baseline_label}) ===")
         print(f"1. Window Enumeration  : WinAgent = {wa_win_ms:7.2f} ms | baseline = {py_win_ms:8.2f} ms ({py_win_ms / max(wa_win_ms, 0.01):6.1f}x faster)")
         print(f"2. Capture + Encode    : WinAgent = {wa_obs_ms:7.2f} ms ({obs_active_kb:5.1f} KB JPEG) | baseline = {py_shot_ms:8.2f} ms ({py_shot_kb:5.1f} KB PNG) ({py_shot_ms / max(wa_obs_ms, 0.01):5.1f}x faster, {py_shot_kb / max(obs_active_kb, 0.1):4.1f}x smaller)")
-        print(f"3. Active Window UIA   : WinAgent = {wa_uia_ms:7.2f} ms ({uia_count} controls, {uia_bytes / 1024.0:.1f} KB compact JSON) | baseline = {py_uia_ms:8.2f} ms ({py_uia_ms / max(wa_uia_ms, 0.01):5.1f}x faster)")
+        print(f"3. Active Window UIA   : WinAgent = {wa_uia_ms:7.2f} ms ({uia_count} controls, compact={uia_compact_bytes / 1024.0:.1f} KB vs json={uia_json_bytes / 1024.0:.1f} KB, {ratio_str}) | baseline = {py_uia_ms:8.2f} ms ({py_uia_ms / max(wa_uia_ms, 0.01):5.1f}x faster)")
         print(f"4. Diff Short-Circuit  : WinAgent = {diff_ms:7.2f} ms (unchanged={diff_summary.get('screen_unchanged')}, images_sent={len(diff_imgs)})")
         print(f"5. Lossless Zoom PNG   : WinAgent = {zoom_ms:7.2f} ms ({zoom_summary['frame']['image_width']}x{zoom_summary['frame']['image_height']})")
         print(f"6. QuickJS-NG Script   : WinAgent = {repl1_ms:7.2f} ms (stateful REPL + window list)")
         print(f"7. Fast-Path 100 Moves : WinAgent = {fast_loop_ms:7.2f} ms ({fast_loop['result']['elapsedMs']} ms inside JS, {100.0 / max(fast_loop_ms / 1000.0, 0.001):.0f} actions/sec)")
-        print(f"8. Pixel + sampleRect  : WinAgent = {sample_ms:7.2f} ms (hex={sample_out['result']['px']['hex']}, colors={sample_out['result']['st']['unique_quantized_colors']})")
-        print(f"9. Clipboard set_image : WinAgent = {set_img_ms:7.2f} ms (32x24 PNG -> CF_DIB + PNG)")
-        print(f"10. AppsFolder Catalog : WinAgent = {apps_cold_ms:7.2f} ms first / {apps_warm_ms:.2f} ms warm ({apps_cold['count']} apps, 0 PowerShell processes)")
-        print(f"11. CDP Discovery      : available={obs_cdp['cdp']['available']}")
-        print(f"12. Zero conhost.exe   : PASS ({conhost_before} -> {conhost_after})")
+        print(f"8. Pixel (1x1 median)  : WinAgent = {pixel_med_ms:7.2f} ms (hex={px_hex})")
+        print(f"9. sampleRect 120x80   : WinAgent = {sample_rect_ms:7.2f} ms (colors={sample_out['result']['unique_quantized_colors']})")
+        print(f"10. High-Res sleep(4)  : WinAgent = {sleep_avg_ms:7.2f} ms avg (10x loop)")
+        print(f"11. Clipboard set_image: WinAgent = {set_img_ms:7.2f} ms (32x24 PNG -> CF_DIB + PNG)")
+        print(f"12. AppsFolder Catalog : WinAgent = {apps_cold_ms:7.2f} ms first / {apps_warm_ms:.2f} ms warm ({apps_cold['count']} apps, 0 PowerShell processes)")
+        print(f"13. CDP Discovery      : available={obs_cdp['cdp']['available']}")
+        print(f"14. Zero conhost.exe   : PASS ({conhost_before} -> {conhost_after})")
         return 0
     finally:
         client.close()

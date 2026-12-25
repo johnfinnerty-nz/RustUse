@@ -137,9 +137,9 @@ def main() -> int:
         assert not err and wait_out["ok"], f"wait failed: {wait_out}"
         print(f"[PASS] Event-driven wait(window_opened): {wait_ms:.2f} ms (daemon waited_ms={wait_out.get('waited_ms')})")
 
-        # 2. Observe target window with WGC vision + single-IPC UIA discovery
+        # 2. Observe target window with WGC vision + single-IPC UIA discovery (compact default)
         t0 = time.perf_counter()
-        obs, imgs, err = client.call_tool(
+        obs_compact, imgs_compact, err = client.call_tool(
             "observe",
             {
                 "scope": "window",
@@ -150,14 +150,35 @@ def main() -> int:
             },
         )
         obs_both_ms = (time.perf_counter() - t0) * 1000
-        assert not err and len(imgs) == 1, f"observe failed: {obs}"
+        assert not err and len(imgs_compact) == 1, f"compact observe failed: {obs_compact}"
+        assert obs_compact.get("uia_format") == "compact", f"expected compact default: {obs_compact}"
+        assert "uia_elements" not in obs_compact, f"compact mode should omit uia_elements: {obs_compact}"
+        compact_text = obs_compact.get("uia_compact", "")
+        assert "edit" in compact_text and "Submit (0)" in compact_text and "Enable Turbo" in compact_text, (
+            f"unexpected uia_compact text: {compact_text!r}"
+        )
+
+        obs, imgs, err = client.call_tool(
+            "observe",
+            {
+                "scope": "window",
+                "title_match": "WinAgent E2E Harness",
+                "vision": True,
+                "uia": True,
+                "uia_format": "json",
+                "windows": False,
+            },
+        )
+        assert not err and len(imgs) == 1, f"json observe failed: {obs}"
         els = obs["uia_elements"]
         edit_el = next(e for e in els if e["role"] == "edit")
         btn_el = next(e for e in els if e["role"] == "button" and "Submit" in e["name"])
         chk_el = next(e for e in els if e["role"] == "checkbox" and "Turbo" in e["name"])
         print(
             f"[PASS] Combined WGC + UIA observe: {obs_both_ms:.2f} ms "
-            f"(backend={obs['frame']['backend']}, controls={len(els)}, edit={edit_el['ref_id']}, btn={btn_el['ref_id']}, chk={chk_el['ref_id']})"
+            f"(backend={obs_compact['frame']['backend']}, controls={len(els)}, "
+            f"compact={len(compact_text)} B vs json={len(json.dumps(els))} B, "
+            f"edit={edit_el['ref_id']}, btn={btn_el['ref_id']}, chk={chk_el['ref_id']})"
         )
 
         # 3. Single-turn batched `act` (focus + uia_set_value + uia_toggle + uia_invoke + inline settled observe)
@@ -176,6 +197,7 @@ def main() -> int:
                     "wait_settle_ms": 60,
                     "max_wait_ms": 400,
                     "uia": True,
+                    "uia_format": "json",
                 },
             },
         )
@@ -193,18 +215,49 @@ def main() -> int:
             f"(1 MCP call total; edit='{after_edit['value']}', btn='{after_btn['name']}', chk='{after_chk['toggle_state']}')"
         )
 
+        # 3b. Focus the EDIT control and verify wait(kind='caret_ready') + mutation-aware pixel/sampleRect
+        _, _, err = client.call_tool(
+            "act",
+            {"steps": [{"op": "uia_focus", "ref_id": after_edit["ref_id"]}]},
+        )
+        assert not err, "uia_focus on edit control failed"
+        t0 = time.perf_counter()
+        caret_out, _, err = client.call_tool(
+            "wait",
+            {"kind": "caret_ready", "timeout_ms": 1500},
+        )
+        caret_ms = (time.perf_counter() - t0) * 1000
+        assert not err and caret_out.get("ok"), f"wait(caret_ready) failed: {caret_out}"
+        print(
+            f"[PASS] wait(caret_ready): {caret_ms:.2f} ms "
+            f"(source={caret_out['caret']['source']})"
+        )
+
         # 4. Single-turn QuickJS-NG `run_script` mutating UIA controls in a loop
         t0 = time.perf_counter()
         script_code = """
             const controls = uia.query({ title_match: "WinAgent E2E Harness" });
             const btn = controls.find(c => c.role === "button" && c.name.startsWith("Submit"));
             const edit = controls.find(c => c.role === "edit");
+            uia.focus(edit.ref_id);
+            const caret = wait.caretReady(1500);
             for (let i = 0; i < 3; i++) {
                 uia.invoke(btn.ref_id);
             }
             uia.setValue(edit.ref_id, "Updated via QuickJS REPL");
+            const active = win.active();
+            const px = screen.pixel(active.rect.left + 40, active.rect.top + 40);
+            const st = screen.sampleRect([
+                active.rect.left + 20,
+                active.rect.top + 20,
+                active.rect.left + 200,
+                active.rect.top + 120
+            ]);
             const refreshed = uia.query({ title_match: "WinAgent E2E Harness" });
             return {
+                caretSource: caret.caret.source,
+                pxHex: px.hex,
+                sampleWidth: st.width,
                 btnName: refreshed.find(c => c.role === "button" && c.name.startsWith("Submit")).name,
                 editVal: refreshed.find(c => c.role === "edit").value
             };
@@ -222,9 +275,11 @@ def main() -> int:
         assert not err and len(repl_imgs) == 1, f"run_script failed: {repl_out}"
         assert repl_out["result"]["btnName"] == "Submit (4)", f"Unexpected btnName: {repl_out}"
         assert repl_out["result"]["editVal"] == "Updated via QuickJS REPL", f"Unexpected editVal: {repl_out}"
+        assert repl_out["result"]["pxHex"].startswith("#"), f"Unexpected pxHex: {repl_out}"
+        assert repl_out["result"]["sampleWidth"] == 180, f"Unexpected sampleWidth: {repl_out}"
         print(
-            f"[PASS] Single-turn QuickJS-NG `run_script` (5 UIA ops + loop + capture): {repl_ms:.2f} ms "
-            f"(result={repl_out['result']})"
+            f"[PASS] Single-turn QuickJS-NG `run_script` (caretReady + 5 UIA ops + fresh pixel/sampleRect + capture): "
+            f"{repl_ms:.2f} ms (result={repl_out['result']})"
         )
 
         # 5. Sensitive-window denylist enforcement & full-desktop pixel redaction test

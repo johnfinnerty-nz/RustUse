@@ -26,8 +26,11 @@ const HWND_CACHE_TTL: Duration = Duration::from_millis(750);
 #[derive(Clone)]
 pub struct SafetyGuard {
     pub config: Arc<DaemonConfig>,
+    started_at: Instant,
     abort_generation: Arc<AtomicU64>,
     window_epoch: Arc<AtomicU64>,
+    mutation_seq: Arc<AtomicU64>,
+    last_mutation_ns: Arc<AtomicU64>,
     pid_cache: Arc<Mutex<HashMap<u32, (String, bool, Instant)>>>,
     hwnd_cache: Arc<Mutex<HashMap<u64, (u64, Instant, Result<(), AgentError>)>>>,
     pub has_ui_access: bool,
@@ -41,14 +44,35 @@ impl SafetyGuard {
         let daemon_user_sid = process_user_sid(unsafe { GetCurrentProcess() }).unwrap_or_else(|| "unknown".to_string());
         Self {
             config,
+            started_at: Instant::now(),
             abort_generation: Arc::new(AtomicU64::new(0)),
             window_epoch: Arc::new(AtomicU64::new(1)),
+            mutation_seq: Arc::new(AtomicU64::new(0)),
+            last_mutation_ns: Arc::new(AtomicU64::new(0)),
             pid_cache: Arc::new(Mutex::new(HashMap::with_capacity(64))),
             hwnd_cache: Arc::new(Mutex::new(HashMap::with_capacity(32))),
             has_ui_access,
             is_daemon_elevated,
             daemon_user_sid,
         }
+    }
+
+    pub fn bump_mutation_seq(&self) -> u64 {
+        let elapsed_ns = self.started_at.elapsed().as_nanos() as u64;
+        self.last_mutation_ns.store(elapsed_ns, Ordering::Release);
+        self.mutation_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn current_mutation_seq(&self) -> u64 {
+        self.mutation_seq.load(Ordering::Acquire)
+    }
+
+    pub fn last_mutation_instant(&self) -> Option<Instant> {
+        if self.current_mutation_seq() == 0 {
+            return None;
+        }
+        let ns = self.last_mutation_ns.load(Ordering::Acquire);
+        Some(self.started_at + Duration::from_nanos(ns))
     }
 
     pub fn current_window_epoch(&self) -> u64 {
@@ -413,5 +437,24 @@ mod tests {
             guard.get_cached_hwnd_validation(hwnd),
             Some(Err(e)) if e.code == ErrorCode::DeniedSensitiveWindow
         ));
+    }
+
+    #[test]
+    fn mutation_seq_increments_and_records_timestamp() {
+        let cfg = Arc::new(DaemonConfig::default());
+        let guard = SafetyGuard::new(cfg);
+        assert_eq!(guard.current_mutation_seq(), 0);
+        assert!(guard.last_mutation_instant().is_none());
+
+        let s1 = guard.bump_mutation_seq();
+        assert_eq!(s1, 1);
+        assert_eq!(guard.current_mutation_seq(), 1);
+        let t1 = guard.last_mutation_instant().unwrap();
+
+        let s2 = guard.bump_mutation_seq();
+        assert_eq!(s2, 2);
+        assert_eq!(guard.current_mutation_seq(), 2);
+        let t2 = guard.last_mutation_instant().unwrap();
+        assert!(t2 >= t1);
     }
 }

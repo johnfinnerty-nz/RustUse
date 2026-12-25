@@ -11,6 +11,7 @@ mod input;
 mod ipc;
 mod repl;
 mod safety;
+mod timing;
 mod uia;
 #[path = "windows.rs"]
 mod win_ops;

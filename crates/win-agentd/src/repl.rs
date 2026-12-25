@@ -122,6 +122,7 @@ const JS_SDK_PRELUDE: &str = r#"
     event: (opts) => callHost("wait", opts),
     activeWindow: (window_title, timeout_ms = 5000) => callHost("wait", { kind: "active_window", window_title, timeout_ms }),
     windowOpened: (window_title, timeout_ms = 5000) => callHost("wait", { kind: "window_opened", window_title, timeout_ms }),
+    caretReady: (timeout_ms = 2000) => callHost("wait", { kind: "caret_ready", timeout_ms }),
     settle: (quiet_ms = 100, timeout_ms = 800) => callHost("wait", { kind: "screen_settled", quiet_ms, timeout_ms }),
     uiaMatch: (match_text, opts = {}) => callHost("wait", Object.assign({ kind: "uia_match", match_text }, opts))
   };
@@ -337,13 +338,7 @@ fn create_sandboxed_session(engine: Arc<EngineContext>) -> Result<JsSession, Age
         let fast_sleep = Function::new(qctx.clone(), move |duration_ms: f64| -> String {
             let res = begin_fast_action(&eng_sleep, &st_sleep, 0).and_then(|abort_gen| {
                 let ms = (duration_ms.max(0.0).round() as u64).min(10_000);
-                let end = Instant::now() + Duration::from_millis(ms);
-                while Instant::now() < end {
-                    eng_sleep.guard.check_not_aborted(abort_gen)?;
-                    let rem = (end - Instant::now()).min(Duration::from_millis(25));
-                    std::thread::sleep(rem);
-                }
-                Ok(())
+                crate::timing::sleep_precise_abortable(ms, abort_gen, &eng_sleep.guard)
             });
             encode_fast_err(res)
         })
@@ -856,7 +851,7 @@ mod tests {
         // 4. Verify new fast-path and helper bindings are wired in JS SDK
         let out3 = repl
             .execute(RunScriptRequest {
-                code: "return { hasPixel: typeof screen.pixel === 'function', hasSampleRect: typeof screen.sampleRect === 'function', hasPolyline: typeof input.polyline === 'function', hasBatch: typeof input.batch === 'function', hasSetImage: typeof clipboard.setImage === 'function', hasPasteImage: typeof clipboard.pasteImage === 'function', hasFastMove: typeof globalThis.__winagent_fast_move === 'function' };".to_string(),
+                code: "return { hasPixel: typeof screen.pixel === 'function', hasSampleRect: typeof screen.sampleRect === 'function', hasPolyline: typeof input.polyline === 'function', hasBatch: typeof input.batch === 'function', hasSetImage: typeof clipboard.setImage === 'function', hasPasteImage: typeof clipboard.pasteImage === 'function', hasCaretReady: typeof wait.caretReady === 'function', hasFastMove: typeof globalThis.__winagent_fast_move === 'function' };".to_string(),
                 session_id: "s1".to_string(),
                 reset: false,
                 timeout_ms: 2_000,
@@ -871,6 +866,7 @@ mod tests {
             "hasBatch",
             "hasSetImage",
             "hasPasteImage",
+            "hasCaretReady",
             "hasFastMove",
         ] {
             assert_eq!(out3.summary_json["result"][key], json!(true), "missing {key}");

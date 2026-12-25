@@ -415,8 +415,89 @@ fn default_format() -> String {
 fn default_quality() -> u8 {
     80
 }
+pub const UIA_COMPACT_SCHEMA: &str =
+    "ref role \"name\" vx,vy [img=ix,iy] [id=] [val=] [state=] [exp=] [*focused]";
+
+fn escape_compact(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars + 3));
+    let mut prev_ws = false;
+    let mut count = 0usize;
+    let trimmed = raw.trim();
+    let total_chars = trimmed.chars().count();
+    for ch in trimmed.chars() {
+        let mapped = match ch {
+            '\r' | '\n' | '\t' | ' ' => ' ',
+            '"' => '\'',
+            other => other,
+        };
+        if mapped == ' ' {
+            if prev_ws {
+                continue;
+            }
+            prev_ws = true;
+        } else {
+            prev_ws = false;
+        }
+        if count >= max_chars {
+            if total_chars > max_chars {
+                out.push_str("...");
+            }
+            break;
+        }
+        out.push(mapped);
+        count += 1;
+    }
+    out
+}
+
+/// Formats UIA elements into one concise line per control to keep agent observations compact.
+pub fn format_uia_compact(elements: &[UiaElementInfo]) -> String {
+    let mut lines = Vec::with_capacity(elements.len());
+    for el in elements {
+        let name = escape_compact(&el.name, 80);
+        let mut line = format!(
+            "{} {} \"{}\" {},{}",
+            el.ref_id, el.role, name, el.center.x, el.center.y
+        );
+        if let Some(ic) = el.image_center {
+            if ic != el.center {
+                line.push_str(&format!(" img={},{}", ic.x, ic.y));
+            }
+        }
+        if !el.automation_id.is_empty() && el.automation_id != el.name {
+            let aid = escape_compact(&el.automation_id, 40).replace(' ', "_");
+            if !aid.is_empty() {
+                line.push_str(&format!(" id={aid}"));
+            }
+        }
+        if let Some(ref v) = el.value {
+            if !v.is_empty() {
+                let val = escape_compact(v, 80);
+                line.push_str(&format!(" val=\"{val}\""));
+            }
+        }
+        if let Some(ref st) = el.toggle_state {
+            line.push_str(&format!(" state={st}"));
+        }
+        if let Some(ref ex) = el.expand_state {
+            line.push_str(&format!(" exp={ex}"));
+        }
+        if el.focused {
+            line.push_str(" *focused");
+        }
+        if el.is_password {
+            line.push_str(" *pw");
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
 fn default_uia_limit() -> usize {
     300
+}
+fn default_uia_format() -> String {
+    "compact".to_string()
 }
 fn default_session_id() -> String {
     "default".to_string()
@@ -458,6 +539,8 @@ pub struct ObserveRequest {
     pub uia: bool,
     #[serde(default = "default_uia_limit")]
     pub uia_max_elements: usize,
+    #[serde(default = "default_uia_format")]
+    pub uia_format: String,
     #[serde(default = "default_true", deserialize_with = "flex_bool")]
     pub windows: bool,
     #[serde(default, deserialize_with = "flex_bool")]
@@ -487,6 +570,7 @@ impl Default for ObserveRequest {
             vision: true,
             uia: false,
             uia_max_elements: default_uia_limit(),
+            uia_format: default_uia_format(),
             windows: true,
             cdp_tabs: false,
             max_edge: default_max_edge(),
@@ -509,6 +593,8 @@ pub struct PostActionObserve {
     pub max_wait_ms: u64,
     #[serde(default, deserialize_with = "flex_bool")]
     pub uia: bool,
+    #[serde(default)]
+    pub uia_format: Option<String>,
     #[serde(default, deserialize_with = "flex_bool")]
     pub diff_only: bool,
     #[serde(default)]
@@ -803,5 +889,53 @@ mod tests {
         assert!(!decoded.focused);
         assert_eq!(decoded.control_type, "");
         assert_eq!(decoded.name, "OK");
+    }
+
+    #[test]
+    fn format_uia_compact_is_concise_and_preserves_key_fields() {
+        let single = UiaElementInfo {
+            ref_id: "e14".to_string(),
+            role: "button".to_string(),
+            control_type: String::new(),
+            name: "Pencil \"Fine\"".to_string(),
+            automation_id: "PencilButton".to_string(),
+            rect: RectI32::new(300, 100, 352, 122),
+            center: PointI32 { x: 326, y: 111 },
+            image_center: Some(PointI32 { x: 217, y: 74 }),
+            focused: true,
+            value: Some("1px".to_string()),
+            toggle_state: Some("on".to_string()),
+            expand_state: Some("collapsed".to_string()),
+            is_password: false,
+        };
+        let line = format_uia_compact(&[single]);
+        assert_eq!(
+            line,
+            "e14 button \"Pencil 'Fine'\" 326,111 img=217,74 id=PencilButton val=\"1px\" state=on exp=collapsed *focused"
+        );
+
+        let batch: Vec<UiaElementInfo> = (0..100)
+            .map(|i| UiaElementInfo {
+                ref_id: format!("e{i}"),
+                role: "button".to_string(),
+                control_type: String::new(),
+                name: format!("Tool {i}"),
+                automation_id: String::new(),
+                rect: RectI32::new(i * 10, 100, i * 10 + 30, 130),
+                center: PointI32 { x: i * 10 + 15, y: 115 },
+                image_center: None,
+                focused: false,
+                value: None,
+                toggle_state: None,
+                expand_state: None,
+                is_password: false,
+            })
+            .collect();
+        let compact = format_uia_compact(&batch);
+        assert!(
+            compact.len() < 5500,
+            "expected 100 compact lines under 5500 bytes, got {}",
+            compact.len()
+        );
     }
 }

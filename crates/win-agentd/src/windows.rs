@@ -15,13 +15,13 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor,
-    GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, MoveWindow, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE,
-    WS_EX_TOOLWINDOW, WindowFromPoint,
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GA_ROOT, GUI_CARETBLINKING,
+    GUITHREADINFO, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MoveWindow,
+    PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE, WS_EX_TOOLWINDOW, WindowFromPoint,
 };
 use windows::core::PWSTR;
 
@@ -357,6 +357,38 @@ pub fn validate_foreground_fast(guard: &SafetyGuard) -> Result<(), AgentError> {
     validate_root_hwnd_fast(fg, guard)
 }
 
+pub fn foreground_has_win32_caret() -> Option<serde_json::Value> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let tid = GetWindowThreadProcessId(fg, None);
+        if tid == 0 {
+            return None;
+        }
+        let mut gti = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut gti).is_err() {
+            return None;
+        }
+        let has_caret = !gti.hwndCaret.0.is_null() || (gti.flags.0 & GUI_CARETBLINKING.0) != 0;
+        if !has_caret {
+            return None;
+        }
+        let r = gti.rcCaret;
+        Some(serde_json::json!({
+            "source": "win32_caret",
+            "caret_hwnd": gti.hwndCaret.0 as usize as u64,
+            "focus_hwnd": gti.hwndFocus.0 as usize as u64,
+            "blinking": (gti.flags.0 & GUI_CARETBLINKING.0) != 0,
+            "caret_rect": [r.left, r.top, r.right, r.bottom]
+        }))
+    }
+}
+
 pub fn resolve_target_window(
     hwnd: Option<u64>,
     title_match: Option<&str>,
@@ -435,6 +467,7 @@ pub fn focus_window(win: &WindowInfo, guard: &SafetyGuard) -> Result<(), AgentEr
             let _ = AttachThreadInput(cur_tid, fg_tid, false);
         }
     }
+    guard.bump_mutation_seq();
     Ok(())
 }
 
@@ -480,6 +513,7 @@ pub fn execute_window_action(
                 MoveWindow(hwnd, rect.left, rect.top, rect.width(), rect.height(), true)
                     .map_err(|e| AgentError::new(ErrorCode::InternalError, format!("MoveWindow failed: {e}")))?;
             }
+            guard.bump_mutation_seq();
             Ok(serde_json::json!({ "ok": true, "hwnd": win.hwnd, "rect": r }))
         }
         "minimize" | "maximize" | "restore" => {
@@ -494,6 +528,7 @@ pub fn execute_window_action(
             unsafe {
                 let _ = ShowWindow(hwnd, cmd);
             }
+            guard.bump_mutation_seq();
             Ok(serde_json::json!({ "ok": true, "hwnd": win.hwnd, "action": req.action }))
         }
         "close" => {
@@ -504,6 +539,7 @@ pub fn execute_window_action(
                 PostMessageW(hwnd, WM_CLOSE, None, None)
                     .map_err(|e| AgentError::new(ErrorCode::InternalError, format!("WM_CLOSE failed: {e}")))?;
             }
+            guard.bump_mutation_seq();
             Ok(serde_json::json!({ "ok": true, "hwnd": win.hwnd, "closed": win.title }))
         }
         other => Err(AgentError::new(

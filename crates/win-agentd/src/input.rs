@@ -1,8 +1,8 @@
 use crate::clipboard;
 use crate::safety::SafetyGuard;
+use crate::timing;
 use crate::win_ops::{validate_foreground_fast, validate_point_fast, virtual_desktop_rect};
 use std::thread;
-use std::time::Duration;
 use win_agent_proto::{AgentError, ErrorCode, PointI32, RectI32, virtual_point_to_sendinput_norm};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
@@ -104,9 +104,10 @@ pub fn click_at(
         ];
         send_inputs(&batch)?;
         if i + 1 < clicks {
-            thread::sleep(Duration::from_millis(12));
+            timing::sleep_precise_ms(10);
         }
     }
+    guard.bump_mutation_seq();
     Ok(())
 }
 
@@ -153,13 +154,15 @@ pub fn drag_between(
             .collect();
         send_inputs(&batch)?;
         thread::yield_now();
-        return send_inputs(&[make_mouse_abs_on(to, vdesk, up, 0)]);
+        send_inputs(&[make_mouse_abs_on(to, vdesk, up, 0)])?;
+        guard.bump_mutation_seq();
+        return Ok(());
     }
 
     let dur = duration_ms.clamp(1, 5_000);
-    // Windows Sleep quantum is ~15.6 ms, so size steps at 16 ms intervals.
-    let steps = ((dur / 16).clamp(1, 120)) as i32;
-    let step_sleep = Duration::from_millis((dur / steps as u64).max(1));
+    // High-resolution waitable timers allow true sub-15 ms pacing.
+    let steps = ((dur / 2).clamp(1, 120)) as i32;
+    let step_ms = (dur / steps as u64).max(1);
 
     for i in 1..=steps {
         if let Err(e) = guard.check_not_aborted(abort_gen) {
@@ -172,10 +175,15 @@ pub fn drag_between(
             y: from.y + ((to.y - from.y) as f64 * t).round() as i32,
         };
         send_inputs(&[make_mouse_abs_on(cur, vdesk, MOUSE_EVENT_FLAGS(0), 0)])?;
-        thread::sleep(step_sleep);
+        if let Err(e) = timing::sleep_precise_abortable(step_ms, abort_gen, guard) {
+            let _ = send_inputs(&[make_mouse_abs_on(to, vdesk, up, 0)]);
+            return Err(e);
+        }
     }
 
-    send_inputs(&[make_mouse_abs_on(to, vdesk, up, 0)])
+    send_inputs(&[make_mouse_abs_on(to, vdesk, up, 0)])?;
+    guard.bump_mutation_seq();
+    Ok(())
 }
 
 pub fn polyline_stroke(
@@ -221,7 +229,9 @@ pub fn polyline_stroke(
             send_inputs(&batch)?;
         }
         thread::yield_now();
-        return send_inputs(&[make_mouse_abs_on(last, vdesk, up, 0)]);
+        send_inputs(&[make_mouse_abs_on(last, vdesk, up, 0)])?;
+        guard.bump_mutation_seq();
+        return Ok(());
     }
 
     let dur = duration_ms.clamp(1, 10_000);
@@ -232,9 +242,14 @@ pub fn polyline_stroke(
             return Err(e);
         }
         send_inputs(&[make_mouse_abs_on(p, vdesk, MOUSE_EVENT_FLAGS(0), 0)])?;
-        thread::sleep(Duration::from_millis(per_pt_ms));
+        if let Err(e) = timing::sleep_precise_abortable(per_pt_ms, abort_gen, guard) {
+            let _ = send_inputs(&[make_mouse_abs_on(last, vdesk, up, 0)]);
+            return Err(e);
+        }
     }
-    send_inputs(&[make_mouse_abs_on(last, vdesk, up, 0)])
+    send_inputs(&[make_mouse_abs_on(last, vdesk, up, 0)])?;
+    guard.bump_mutation_seq();
+    Ok(())
 }
 
 pub fn scroll_at(
@@ -280,7 +295,11 @@ pub fn scroll_at(
             },
         });
     }
-    send_inputs(&inputs)
+    if !inputs.is_empty() {
+        send_inputs(&inputs)?;
+        guard.bump_mutation_seq();
+    }
+    Ok(())
 }
 
 fn is_extended_vk(vk: VIRTUAL_KEY) -> bool {
@@ -419,13 +438,17 @@ pub fn send_hotkey(chord: &str, guard: &SafetyGuard) -> Result<(), AgentError> {
     for &vk in vks.iter().rev() {
         batch.push(make_vk_input(vk, true));
     }
-    send_inputs(&batch)
+    send_inputs(&batch)?;
+    guard.bump_mutation_seq();
+    Ok(())
 }
 
 pub fn send_single_key_state(key: &str, down: bool, guard: &SafetyGuard) -> Result<(), AgentError> {
     validate_foreground_target(guard)?;
     let vk = parse_key_name(key)?;
-    send_inputs(&[make_vk_input(vk, !down)])
+    send_inputs(&[make_vk_input(vk, !down)])?;
+    guard.bump_mutation_seq();
+    Ok(())
 }
 
 pub fn build_unicode_inputs(text: &str) -> Vec<INPUT> {
@@ -484,16 +507,16 @@ pub fn type_text(
 ) -> Result<(), AgentError> {
     if let Some(p) = pt {
         click_at(p, "left", 1, guard)?;
-        thread::sleep(Duration::from_millis(10));
+        timing::sleep_precise_ms(10);
     } else {
         validate_foreground_target(guard)?;
     }
 
     if clear {
         send_hotkey("ctrl+a", guard)?;
-        thread::sleep(Duration::from_millis(8));
+        timing::sleep_precise_ms(8);
         send_hotkey("backspace", guard)?;
-        thread::sleep(Duration::from_millis(8));
+        timing::sleep_precise_ms(8);
     }
 
     if !text.is_empty() {
@@ -504,11 +527,11 @@ pub fn type_text(
         } else {
             let prior = clipboard::get_text().ok();
             clipboard::set_text(text, true)?;
-            thread::sleep(Duration::from_millis(12));
+            timing::sleep_precise_ms(12);
             send_hotkey("ctrl+v", guard)?;
             if let Some(prev) = prior {
                 if !prev.is_empty() {
-                    thread::sleep(Duration::from_millis(18));
+                    timing::sleep_precise_ms(18);
                     let _ = clipboard::set_text(&prev, true);
                 }
             }
@@ -516,9 +539,10 @@ pub fn type_text(
     }
 
     if press_enter {
-        thread::sleep(Duration::from_millis(6));
+        timing::sleep_precise_ms(6);
         send_hotkey("enter", guard)?;
     }
+    guard.bump_mutation_seq();
     Ok(())
 }
 
