@@ -4,7 +4,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use win_agent_proto::RectI32;
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -27,7 +27,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::core::Interface;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,15 +37,17 @@ pub enum WgcTarget {
 }
 
 struct SharedD3d {
-    d3d_device: ID3D11Device,
-    d3d_context: ID3D11DeviceContext,
+    // Drop WinRT wrapper and immediate context before releasing the D3D11 device.
     winrt_device: IDirect3DDevice,
+    d3d_context: ID3D11DeviceContext,
+    d3d_device: ID3D11Device,
 }
 
 struct ActiveWgcSession {
     _item: GraphicsCaptureItem,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
+    frame_arrived_token: EventRegistrationToken,
     pool_size: SizeInt32,
     staging: Option<(u32, u32, ID3D11Texture2D)>,
     sub_staging: Option<(u32, u32, ID3D11Texture2D)>,
@@ -60,6 +62,7 @@ struct ActiveWgcSession {
 
 impl Drop for ActiveWgcSession {
     fn drop(&mut self) {
+        let _ = self.pool.RemoveFrameArrived(self.frame_arrived_token);
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
@@ -87,9 +90,25 @@ struct WgcSubRectRequest {
     reply: Sender<Result<(Vec<u8>, u32, u32), String>>,
 }
 
+struct WgcWorkerInner {
+    tx: Option<Sender<WgcCommand>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for WgcWorkerInner {
+    fn drop(&mut self) {
+        let _ = self.tx.take();
+        if let Some(h) = self.handle.take() {
+            if h.thread().id() != std::thread::current().id() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct WgcCaptureManager {
-    tx: Sender<WgcCommand>,
+    inner: Arc<WgcWorkerInner>,
 }
 
 impl WgcCaptureManager {
@@ -97,16 +116,23 @@ impl WgcCaptureManager {
         let (tx, rx) = mpsc::channel::<WgcCommand>();
         let ttl = Duration::from_secs(idle_release_secs.max(3));
 
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("win-agent-wgc-worker".to_string())
             .spawn(move || run_wgc_worker(rx, ttl))
             .expect("failed to spawn WGC worker thread");
 
-        Self { tx }
+        Self {
+            inner: Arc::new(WgcWorkerInner {
+                tx: Some(tx),
+                handle: Some(handle),
+            }),
+        }
     }
 
     pub fn warmup(&self) {
-        let _ = self.tx.send(WgcCommand::Warmup);
+        if let Some(ref tx) = self.inner.tx {
+            let _ = tx.send(WgcCommand::Warmup);
+        }
     }
 
     pub fn capture_target_fresh(
@@ -117,7 +143,10 @@ impl WgcCaptureManager {
         last_mutation_at: Option<Instant>,
     ) -> Result<RawBgraFrame, String> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
+        self.inner
+            .tx
+            .as_ref()
+            .ok_or_else(|| "WGC worker channel closed".to_string())?
             .send(WgcCommand::Capture(WgcRequest {
                 target,
                 virtual_rect,
@@ -139,7 +168,10 @@ impl WgcCaptureManager {
         last_mutation_at: Option<Instant>,
     ) -> Result<(Vec<u8>, u32, u32), String> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
+        self.inner
+            .tx
+            .as_ref()
+            .ok_or_else(|| "WGC worker channel closed".to_string())?
             .send(WgcCommand::CaptureSubRect(WgcSubRectRequest {
                 target,
                 local_rect,
@@ -158,59 +190,65 @@ fn ensure_shared_d3d(shared_d3d: &mut Option<SharedD3d>) -> Result<&SharedD3d, S
     if shared_d3d.is_none() {
         let (d3d_device, d3d_context, winrt_device) = create_d3d11_devices()?;
         *shared_d3d = Some(SharedD3d {
-            d3d_device,
-            d3d_context,
             winrt_device,
+            d3d_context,
+            d3d_device,
         });
     }
     Ok(shared_d3d.as_ref().unwrap())
 }
 
 fn run_wgc_worker(rx: mpsc::Receiver<WgcCommand>, ttl: Duration) {
-    unsafe {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
+    {
+        let mut shared_d3d: Option<SharedD3d> = None;
+        let mut sessions: HashMap<WgcTarget, ActiveWgcSession> = HashMap::new();
+
+        loop {
+            match rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(WgcCommand::Warmup) => {
+                    let _ = ensure_shared_d3d(&mut shared_d3d);
+                }
+                Ok(WgcCommand::Capture(req)) => {
+                    let res = ensure_shared_d3d(&mut shared_d3d).and_then(|d3d| {
+                        capture_on_worker(
+                            d3d,
+                            &mut sessions,
+                            req.target,
+                            req.virtual_rect,
+                            req.min_mutation_seq,
+                            req.last_mutation_at,
+                        )
+                    });
+                    let _ = req.reply.send(res);
+                    sessions.retain(|_, sess| sess.last_used.elapsed() < ttl);
+                }
+                Ok(WgcCommand::CaptureSubRect(req)) => {
+                    let res = ensure_shared_d3d(&mut shared_d3d).and_then(|d3d| {
+                        capture_subrect_on_worker(
+                            d3d,
+                            &mut sessions,
+                            req.target,
+                            req.local_rect,
+                            req.min_mutation_seq,
+                            req.last_mutation_at,
+                        )
+                    });
+                    let _ = req.reply.send(res);
+                    sessions.retain(|_, sess| sess.last_used.elapsed() < ttl);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    sessions.retain(|_, sess| sess.last_used.elapsed() < ttl);
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        drop(sessions);
+        drop(shared_d3d);
     }
-
-    let mut shared_d3d: Option<SharedD3d> = None;
-    let mut sessions: HashMap<WgcTarget, ActiveWgcSession> = HashMap::new();
-
-    loop {
-        match rx.recv_timeout(Duration::from_secs(3)) {
-            Ok(WgcCommand::Warmup) => {
-                let _ = ensure_shared_d3d(&mut shared_d3d);
-            }
-            Ok(WgcCommand::Capture(req)) => {
-                let res = ensure_shared_d3d(&mut shared_d3d).and_then(|d3d| {
-                    capture_on_worker(
-                        d3d,
-                        &mut sessions,
-                        req.target,
-                        req.virtual_rect,
-                        req.min_mutation_seq,
-                        req.last_mutation_at,
-                    )
-                });
-                let _ = req.reply.send(res);
-                sessions.retain(|_, sess| sess.last_used.elapsed() < ttl);
-            }
-            Ok(WgcCommand::CaptureSubRect(req)) => {
-                let res = ensure_shared_d3d(&mut shared_d3d).and_then(|d3d| {
-                    capture_subrect_on_worker(
-                        d3d,
-                        &mut sessions,
-                        req.target,
-                        req.local_rect,
-                        req.min_mutation_seq,
-                        req.last_mutation_at,
-                    )
-                });
-                let _ = req.reply.send(res);
-                sessions.retain(|_, sess| sess.last_used.elapsed() < ttl);
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                sessions.retain(|_, sess| sess.last_used.elapsed() < ttl);
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
+    if ro_ok {
+        unsafe {
+            RoUninitialize();
         }
     }
 }
@@ -368,16 +406,17 @@ fn create_wgc_session(d3d: &SharedD3d, target: WgcTarget) -> Result<ActiveWgcSes
 
     let arrived_signal = Arc::new((Mutex::new((0u64, None::<Instant>)), Condvar::new()));
     let sig_clone = Arc::clone(&arrived_signal);
-    pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
-        let (lock, cvar) = &*sig_clone;
-        if let Ok(mut st) = lock.lock() {
-            st.0 += 1;
-            st.1 = Some(Instant::now());
-            cvar.notify_all();
-        }
-        Ok(())
-    }))
-    .map_err(|e| format!("FrameArrived registration failed: {e}"))?;
+    let frame_arrived_token = pool
+        .FrameArrived(&TypedEventHandler::new(move |_, _| {
+            let (lock, cvar) = &*sig_clone;
+            if let Ok(mut st) = lock.lock() {
+                st.0 += 1;
+                st.1 = Some(Instant::now());
+                cvar.notify_all();
+            }
+            Ok(())
+        }))
+        .map_err(|e| format!("FrameArrived registration failed: {e}"))?;
 
     let session = pool
         .CreateCaptureSession(&item)
@@ -394,6 +433,7 @@ fn create_wgc_session(d3d: &SharedD3d, target: WgcTarget) -> Result<ActiveWgcSes
         _item: item,
         pool,
         session,
+        frame_arrived_token,
         pool_size: size,
         staging: None,
         sub_staging: None,

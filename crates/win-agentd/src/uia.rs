@@ -4,11 +4,12 @@ use crate::overlay::OverlayController;
 use crate::safety::SafetyGuard;
 use crate::win_ops::{get_window_class, inspect_single_window, resolve_target_window};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use win_agent_proto::{AgentError, ErrorCode, FrameMeta, PointI32, RectI32, UiaElementInfo};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
@@ -73,9 +74,25 @@ enum UiaCommand {
     },
 }
 
+struct UiaWorkerInner {
+    tx: Option<Sender<UiaCommand>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for UiaWorkerInner {
+    fn drop(&mut self) {
+        let _ = self.tx.take();
+        if let Some(h) = self.handle.take() {
+            if h.thread().id() != std::thread::current().id() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct UiaEngine {
-    tx: Sender<UiaCommand>,
+    inner: Arc<UiaWorkerInner>,
     guard: SafetyGuard,
 }
 
@@ -83,11 +100,17 @@ impl UiaEngine {
     pub fn start(guard: SafetyGuard, overlay: OverlayController) -> Self {
         let (tx, rx) = mpsc::channel::<UiaCommand>();
         let worker_guard = guard.clone();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("win-agent-uia-mta".to_string())
             .spawn(move || run_uia_mta_worker(rx, worker_guard, overlay))
             .expect("failed to spawn MTA UIA worker thread");
-        Self { tx, guard }
+        Self {
+            inner: Arc::new(UiaWorkerInner {
+                tx: Some(tx),
+                handle: Some(handle),
+            }),
+            guard,
+        }
     }
 
     pub fn query_target(
@@ -105,7 +128,10 @@ impl UiaEngine {
             ));
         }
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
+        self.inner
+            .tx
+            .as_ref()
+            .ok_or_else(|| AgentError::new(ErrorCode::InternalError, "UIA worker channel closed"))?
             .send(UiaCommand::QueryWindow {
                 hwnd: win.hwnd,
                 max_elements: max_elements.clamp(1, 1500),
@@ -132,7 +158,10 @@ impl UiaEngine {
             ));
         }
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
+        self.inner
+            .tx
+            .as_ref()
+            .ok_or_else(|| AgentError::new(ErrorCode::InternalError, "UIA worker channel closed"))?
             .send(UiaCommand::MatchElement {
                 hwnd: win.hwnd,
                 text,
@@ -147,7 +176,10 @@ impl UiaEngine {
 
     pub fn focused_is_text_input(&self) -> Result<Option<serde_json::Value>, AgentError> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
+        self.inner
+            .tx
+            .as_ref()
+            .ok_or_else(|| AgentError::new(ErrorCode::InternalError, "UIA worker channel closed"))?
             .send(UiaCommand::CheckFocusedTextInput { reply: reply_tx })
             .map_err(|_| AgentError::new(ErrorCode::InternalError, "UIA worker channel closed"))?;
         reply_rx
@@ -164,7 +196,10 @@ impl UiaEngine {
         delta_y: i32,
     ) -> Result<UiaPatternResult, AgentError> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
+        self.inner
+            .tx
+            .as_ref()
+            .ok_or_else(|| AgentError::new(ErrorCode::InternalError, "UIA worker channel closed"))?
             .send(UiaCommand::PatternOp {
                 op: op.to_string(),
                 ref_id: ref_id.to_string(),
@@ -199,7 +234,6 @@ struct UiaWorkerState {
 
 fn create_uia_instance() -> Result<IUIAutomation, String> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let uia: IUIAutomation =
             CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
                 .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
@@ -985,74 +1019,92 @@ fn run_uia_mta_worker(
     guard: SafetyGuard,
     overlay: OverlayController,
 ) {
-    let uia = match create_uia_instance() {
-        Ok(u) => u,
-        Err(e) => {
-            tracing::error!("Failed to initialize MTA UIA worker: {e}");
-            return;
-        }
-    };
-    let (cache_req, base_cond) = match build_cache_and_condition(&uia) {
-        Ok(pair) => pair,
-        Err(e) => {
-            tracing::error!("Failed to initialize UIA CacheRequest: {e}");
-            return;
-        }
-    };
-
-    let mut state = UiaWorkerState {
-        uia,
-        cache_req,
-        base_cond,
-        next_ref_num: 1,
-        refs: HashMap::with_capacity(512),
-        ref_order: Vec::with_capacity(512),
-        guard,
-        overlay,
-    };
-
-    while let Ok(cmd) = rx.recv() {
-        match cmd {
-            UiaCommand::QueryWindow {
-                hwnd,
-                max_elements,
-                frame_meta,
-                reply,
-            } => {
-                let res = state.query_hwnd(hwnd, max_elements, frame_meta.as_ref());
-                let _ = reply.send(res);
-            }
-            UiaCommand::MatchElement {
-                hwnd,
-                text,
-                role,
-                reply,
-            } => {
-                let res = state.match_hwnd(hwnd, text.as_deref(), role.as_deref());
-                let _ = reply.send(res);
-            }
-            UiaCommand::CheckFocusedTextInput { reply } => {
-                let res = state.check_focused_text_input();
-                let _ = reply.send(res);
-            }
-            UiaCommand::PatternOp {
-                op,
-                ref_id,
-                text,
-                delta_x,
-                delta_y,
-                reply,
-            } => {
-                let target_center = state.refs.get(&ref_id).map(|s| s.center);
-                let res = state.execute_pattern_op(&op, &ref_id, text.as_deref(), delta_x, delta_y);
-                if matches!(res, Ok(UiaPatternResult::Done(_))) {
-                    state.guard.bump_mutation_seq();
-                    if let Some(c) = target_center {
-                        state.overlay.notify_agent_cursor(c, true, false, false, false);
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+    {
+        let uia = match create_uia_instance() {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::error!("Failed to initialize MTA UIA worker: {e}");
+                if com_ok {
+                    unsafe {
+                        CoUninitialize();
                     }
                 }
-                let _ = reply.send(res);
+                return;
             }
+        };
+        let (cache_req, base_cond) = match build_cache_and_condition(&uia) {
+            Ok(pair) => pair,
+            Err(e) => {
+                tracing::error!("Failed to initialize UIA CacheRequest: {e}");
+                if com_ok {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+                return;
+            }
+        };
+
+        let mut state = UiaWorkerState {
+            uia,
+            cache_req,
+            base_cond,
+            next_ref_num: 1,
+            refs: HashMap::with_capacity(512),
+            ref_order: Vec::with_capacity(512),
+            guard,
+            overlay,
+        };
+
+        while let Ok(cmd) = rx.recv() {
+            match cmd {
+                UiaCommand::QueryWindow {
+                    hwnd,
+                    max_elements,
+                    frame_meta,
+                    reply,
+                } => {
+                    let res = state.query_hwnd(hwnd, max_elements, frame_meta.as_ref());
+                    let _ = reply.send(res);
+                }
+                UiaCommand::MatchElement {
+                    hwnd,
+                    text,
+                    role,
+                    reply,
+                } => {
+                    let res = state.match_hwnd(hwnd, text.as_deref(), role.as_deref());
+                    let _ = reply.send(res);
+                }
+                UiaCommand::CheckFocusedTextInput { reply } => {
+                    let res = state.check_focused_text_input();
+                    let _ = reply.send(res);
+                }
+                UiaCommand::PatternOp {
+                    op,
+                    ref_id,
+                    text,
+                    delta_x,
+                    delta_y,
+                    reply,
+                } => {
+                    let target_center = state.refs.get(&ref_id).map(|s| s.center);
+                    let res = state.execute_pattern_op(&op, &ref_id, text.as_deref(), delta_x, delta_y);
+                    if matches!(res, Ok(UiaPatternResult::Done(_))) {
+                        state.guard.bump_mutation_seq();
+                        if let Some(c) = target_center {
+                            state.overlay.notify_agent_cursor(c, true, false, false, false);
+                        }
+                    }
+                    let _ = reply.send(res);
+                }
+            }
+        }
+    }
+    if com_ok {
+        unsafe {
+            CoUninitialize();
         }
     }
 }

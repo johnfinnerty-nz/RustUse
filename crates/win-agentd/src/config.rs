@@ -17,6 +17,14 @@ pub struct DaemonConfig {
     pub redact_denied_in_full_capture: bool,
     pub enable_overlay: bool,
     pub enable_virtual_cursor: bool,
+    pub reflex_provider: String,
+    pub reflex_model: String,
+    pub reflex_endpoint: String,
+    pub reflex_api_key_env: String,
+    pub reflex_api_key_file: Option<String>,
+    pub reflex_base_url: String,
+    pub reflex_max_steps: usize,
+    pub reflex_timeout_ms: u32,
 }
 
 impl Default for DaemonConfig {
@@ -49,6 +57,14 @@ impl Default for DaemonConfig {
             redact_denied_in_full_capture: true,
             enable_overlay: true,
             enable_virtual_cursor: true,
+            reflex_provider: "gemini".to_string(),
+            reflex_model: "gemini-3.5-flash-lite".to_string(),
+            reflex_endpoint: String::new(),
+            reflex_api_key_env: "GEMINI_API_KEY".to_string(),
+            reflex_api_key_file: None,
+            reflex_base_url: "https://generativelanguage.googleapis.com".to_string(),
+            reflex_max_steps: 8,
+            reflex_timeout_ms: 15_000,
         }
     }
 }

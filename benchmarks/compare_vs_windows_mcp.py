@@ -178,7 +178,7 @@ def main() -> int:
         tools_res = client.request("tools/list")
         cold_mcp_ms = (time.perf_counter() - t0) * 1000
         tools = tools_res["result"]["tools"]
-        assert len(tools) == 7, f"Expected 7 tools, got {len(tools)}"
+        assert len(tools) == 9, f"Expected 9 tools, got {len(tools)}"
         print(
             f"[PASS] MCP initialize + tools/list ({len(tools)} tools): {cold_mcp_ms:.2f} ms "
             f"(protocol={init_res['result']['protocolVersion']})"
@@ -416,6 +416,49 @@ def main() -> int:
         )
         assert not err and "cdp" in obs_cdp
 
+        # Offline Windows.Media.Ocr benchmark
+        t0 = time.perf_counter()
+        ocr_summary, _, err = client.call_tool(
+            "observe",
+            {"scope": "active_window", "vision": False, "uia": False, "ocr": True, "windows": False},
+        )
+        ocr_total_ms = (time.perf_counter() - t0) * 1000
+        assert not err and ocr_summary.get("ocr_format") == "compact", f"ocr failed: {ocr_summary}"
+        ocr_lines = ocr_summary.get("ocr_count", 0)
+        ocr_engine_ms = ocr_summary.get("ocr_ms", 0.0)
+
+        # Parallel fused observe (vision + UIA + OCR in 1 call)
+        t0 = time.perf_counter()
+        fused_summary, fused_imgs, err = client.call_tool(
+            "observe",
+            {"scope": "active_window", "vision": True, "uia": True, "ocr": True, "windows": False},
+        )
+        fused_ms = (time.perf_counter() - t0) * 1000
+        assert (
+            not err
+            and len(fused_imgs) == 1
+            and fused_summary.get("uia_format") == "compact"
+            and fused_summary.get("ocr_format") == "compact"
+        ), f"fused observe failed: {fused_summary}"
+
+        # Cached recipe list + built-in run benchmark
+        t0 = time.perf_counter()
+        rec_list, _, err = client.call_tool("recipe", {"action": "list"})
+        rec_list_ms = (time.perf_counter() - t0) * 1000
+        assert not err and rec_list.get("ok") and rec_list.get("count", 0) >= 3, (
+            f"recipe list failed: {rec_list}"
+        )
+
+        t0 = time.perf_counter()
+        rec_run, _, err = client.call_tool(
+            "recipe",
+            {"action": "run", "name": "window.ensure_ready", "params": {"title_match": ""}},
+        )
+        rec_run_ms = (time.perf_counter() - t0) * 1000
+        assert not err and rec_run.get("ok") and rec_run.get("recipe") == "window.ensure_ready", (
+            f"recipe run failed: {rec_run}"
+        )
+
         conhost_after = count_conhost_windows()
         assert conhost_after <= conhost_before, f"Unexpected conhost.exe popup detected ({conhost_before} -> {conhost_after})"
 
@@ -474,7 +517,10 @@ def main() -> int:
         print(f"11. Clipboard set_image: WinAgent = {set_img_ms:7.2f} ms (32x24 PNG -> CF_DIB + PNG)")
         print(f"12. AppsFolder Catalog : WinAgent = {apps_cold_ms:7.2f} ms first / {apps_warm_ms:.2f} ms warm ({apps_cold['count']} apps, 0 PowerShell processes)")
         print(f"13. CDP Discovery      : available={obs_cdp['cdp']['available']}")
-        print(f"14. Zero conhost.exe   : PASS ({conhost_before} -> {conhost_after})")
+        print(f"14. Offline WinRT OCR  : WinAgent = {ocr_total_ms:7.2f} ms total / {ocr_engine_ms:.1f} ms engine ({ocr_lines} lines)")
+        print(f"15. Parallel Fused Obs : WinAgent = {fused_ms:7.2f} ms (vision + compact UIA + compact OCR)")
+        print(f"16. Recipe list / run  : WinAgent = {rec_list_ms:7.2f} ms list ({rec_list['count']} recipes) / {rec_run_ms:.2f} ms run (window.ensure_ready)")
+        print(f"17. Zero conhost.exe   : PASS ({conhost_before} -> {conhost_after})")
         return 0
     finally:
         client.close()

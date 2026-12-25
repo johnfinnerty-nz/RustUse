@@ -378,27 +378,44 @@ impl CaptureEngine {
         }))
     }
 
-    pub fn capture_for_observe(&self, req: &ObserveRequest) -> Result<CaptureOutcome, AgentError> {
-        let (mut raw, dpi, denied_rects) = self.grab_raw_for_scope(
-            &req.scope,
-            req.hwnd,
-            req.title_match.as_deref(),
-            req.rect,
-            req.display,
-        )?;
-
-        let pre_redacted = if !denied_rects.is_empty() {
-            let buf = std::sync::Arc::make_mut(&mut raw.bgra);
-            redact_rgba_regions(
-                buf,
-                raw.width,
-                raw.height,
-                raw.virtual_rect,
-                &denied_rects,
-            )
+    pub fn predicted_image_frame_meta(raw: &RawBgraFrame, dpi: u32, req: &ObserveRequest) -> FrameMeta {
+        let (iw, ih) = if req.max_edge > 0 && req.zoom_rect.is_none() {
+            let max_dim = raw.width.max(raw.height);
+            if max_dim > req.max_edge {
+                let s = req.max_edge as f64 / max_dim as f64;
+                (
+                    ((raw.width as f64 * s).round() as u32).max(1),
+                    ((raw.height as f64 * s).round() as u32).max(1),
+                )
+            } else {
+                (raw.width, raw.height)
+            }
         } else {
-            0
+            (raw.width, raw.height)
         };
+        FrameMeta {
+            frame_id: String::new(),
+            virtual_rect: raw.virtual_rect,
+            image_width: iw,
+            image_height: ih,
+            dpi,
+            captured_at_ms: 0,
+            backend: raw.backend.to_string(),
+        }
+    }
+
+    pub fn fast_sig_for_scope(&self, scope: &str) -> Option<u64> {
+        let (raw, _, _) = self.grab_raw_for_scope(scope, None, None, None, None).ok()?;
+        Some(fast_quiescence_signature(&raw.bgra, raw.width, raw.height))
+    }
+
+    pub fn encode_raw_for_observe(
+        &self,
+        raw: RawBgraFrame,
+        dpi: u32,
+        pre_redacted: usize,
+        req: &ObserveRequest,
+    ) -> Result<CaptureOutcome, AgentError> {
 
         // Optional lossless 1:1 zoom crop
         if let Some(zr) = req.zoom_rect {
@@ -530,6 +547,31 @@ impl CaptureEngine {
             dirty_virtual_rect: None,
             image: Some(payload),
         })
+    }
+
+    pub fn prepare_redacted_raw(
+        &self,
+        req: &ObserveRequest,
+    ) -> Result<(RawBgraFrame, u32, usize), AgentError> {
+        let (mut raw, dpi, denied_rects) = self.grab_raw_for_scope(
+            &req.scope,
+            req.hwnd,
+            req.title_match.as_deref(),
+            req.rect,
+            req.display,
+        )?;
+        let pre_redacted = if !denied_rects.is_empty() {
+            let buf = std::sync::Arc::make_mut(&mut raw.bgra);
+            redact_rgba_regions(buf, raw.width, raw.height, raw.virtual_rect, &denied_rects)
+        } else {
+            0
+        };
+        Ok((raw, dpi, pre_redacted))
+    }
+
+    pub fn capture_for_observe(&self, req: &ObserveRequest) -> Result<CaptureOutcome, AgentError> {
+        let (raw, dpi, pre_redacted) = self.prepare_redacted_raw(req)?;
+        self.encode_raw_for_observe(raw, dpi, pre_redacted, req)
     }
 
     /// Watches captured frames until at least one change occurs (or an initial reaction grace

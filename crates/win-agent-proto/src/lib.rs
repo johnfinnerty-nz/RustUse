@@ -541,6 +541,12 @@ pub struct ObserveRequest {
     pub uia_max_elements: usize,
     #[serde(default = "default_uia_format")]
     pub uia_format: String,
+    #[serde(default, deserialize_with = "flex_bool")]
+    pub ocr: bool,
+    #[serde(default = "default_uia_format")]
+    pub ocr_format: String,
+    #[serde(default)]
+    pub focus_title: Option<String>,
     #[serde(default = "default_true", deserialize_with = "flex_bool")]
     pub windows: bool,
     #[serde(default, deserialize_with = "flex_bool")]
@@ -571,6 +577,9 @@ impl Default for ObserveRequest {
             uia: false,
             uia_max_elements: default_uia_limit(),
             uia_format: default_uia_format(),
+            ocr: false,
+            ocr_format: default_uia_format(),
+            focus_title: None,
             windows: true,
             cdp_tabs: false,
             max_edge: default_max_edge(),
@@ -595,6 +604,8 @@ pub struct PostActionObserve {
     pub uia: bool,
     #[serde(default)]
     pub uia_format: Option<String>,
+    #[serde(default, deserialize_with = "flex_bool")]
+    pub ocr: bool,
     #[serde(default, deserialize_with = "flex_bool")]
     pub diff_only: bool,
     #[serde(default)]
@@ -696,10 +707,14 @@ pub struct WaitRequest {
     pub window_title: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
+    #[serde(default, deserialize_with = "flex_opt_i32_4")]
+    pub rect: Option<[i32; 4]>,
     #[serde(default = "default_quiet_ms")]
     pub quiet_ms: u64,
     #[serde(default = "default_wait_timeout")]
     pub timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub any: Vec<WaitRequest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -739,6 +754,56 @@ pub struct ClipboardRequest {
     pub image_base64: Option<String>,
 }
 
+fn default_goal_steps() -> u32 {
+    8
+}
+fn default_goal_vision() -> String {
+    "auto".to_string()
+}
+fn default_goal_timeout() -> u64 {
+    30_000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecipeRequest {
+    pub action: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub app_hint: Option<String>,
+    #[serde(default, deserialize_with = "flex_vec_string")]
+    pub params_schema: Vec<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub params: Option<serde_json::Value>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub max_actions: Option<u32>,
+    #[serde(default)]
+    pub return_capture: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActGoalRequest {
+    pub goal: String,
+    #[serde(default)]
+    pub target_window: Option<String>,
+    #[serde(default = "default_goal_steps")]
+    pub max_steps: u32,
+    #[serde(default = "default_goal_vision")]
+    pub use_vision: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_goal_timeout")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub return_capture: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", content = "params", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -750,6 +815,8 @@ pub enum IpcRequest {
     Window(WindowRequest),
     App(AppRequest),
     Clipboard(ClipboardRequest),
+    Recipe(RecipeRequest),
+    ActGoal(ActGoalRequest),
 }
 
 // ---------------------------------------------------------------------------
@@ -937,5 +1004,39 @@ mod tests {
             "expected 100 compact lines under 5500 bytes, got {}",
             compact.len()
         );
+    }
+
+    #[test]
+    fn round_trip_recipe_and_act_goal_requests() {
+        let r_req = IpcRequest::Recipe(RecipeRequest {
+            action: "run".to_string(),
+            name: Some("window.ensure_ready".to_string()),
+            description: None,
+            app_hint: None,
+            params_schema: Vec::new(),
+            code: None,
+            params: Some(serde_json::json!({ "title_match": "Paint" })),
+            timeout_ms: Some(10_000),
+            max_actions: Some(50),
+            return_capture: None,
+        });
+        let mut buf = Vec::new();
+        write_frame_sync(&mut buf, &r_req).unwrap();
+        let decoded: IpcRequest = read_frame_sync(&mut Cursor::new(buf)).unwrap();
+        assert!(matches!(decoded, IpcRequest::Recipe(r) if r.action == "run"));
+
+        let g_req = IpcRequest::ActGoal(ActGoalRequest {
+            goal: "Click Save".to_string(),
+            target_window: None,
+            max_steps: 5,
+            use_vision: "auto".to_string(),
+            model: None,
+            timeout_ms: 20_000,
+            return_capture: None,
+        });
+        let mut buf2 = Vec::new();
+        write_frame_sync(&mut buf2, &g_req).unwrap();
+        let decoded2: IpcRequest = read_frame_sync(&mut Cursor::new(buf2)).unwrap();
+        assert!(matches!(decoded2, IpcRequest::ActGoal(g) if g.max_steps == 5));
     }
 }

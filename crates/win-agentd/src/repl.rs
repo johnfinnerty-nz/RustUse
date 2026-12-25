@@ -56,7 +56,15 @@ const JS_SDK_PRELUDE: &str = r#"
     observe: (opts = {}) => callHost("observe", opts),
     cursor: () => callHost("cursor", {}),
     pixel: (x, y, opts = {}) => callHost("pixel", Object.assign({ x, y }, opts)),
-    sampleRect: (rect, opts = {}) => callHost("sample_rect", Object.assign({ rect }, opts))
+    sampleRect: (rect, opts = {}) => callHost("sample_rect", Object.assign({ rect }, opts)),
+    ocr: (opts = {}) => callHost("ocr", opts),
+    findText: (text, opts = {}) => callHost("find_text", Object.assign({ text: String(text) }, opts)),
+    clickText: (text, opts = {}) => {
+      const m = callHost("find_text", Object.assign({ text: String(text) }, opts));
+      if (!m || !m.found) throw new Error("OCR text not found: " + text);
+      g.input.click(m.center.x, m.center.y, opts);
+      return m;
+    }
   };
 
   g.win = {
@@ -124,8 +132,22 @@ const JS_SDK_PRELUDE: &str = r#"
     windowOpened: (window_title, timeout_ms = 5000) => callHost("wait", { kind: "window_opened", window_title, timeout_ms }),
     titleChanged: (previous_title, timeout_ms = 2000) => callHost("wait", { kind: "title_changed", match_text: previous_title === undefined ? undefined : String(previous_title), timeout_ms }),
     caretReady: (timeout_ms = 2000) => callHost("wait", { kind: "caret_ready", timeout_ms }),
+    ocrText: (match_text, opts = {}) => callHost("wait", Object.assign({ kind: "ocr_text", match_text: String(match_text) }, typeof opts === "number" ? { timeout_ms: opts } : opts)),
+    any: (conditions, timeout_ms = 5000) => callHost("wait", { kind: "any", any: conditions, timeout_ms }),
     settle: (quiet_ms = 100, timeout_ms = 800) => callHost("wait", { kind: "screen_settled", quiet_ms, timeout_ms }),
     uiaMatch: (match_text, opts = {}) => callHost("wait", Object.assign({ kind: "uia_match", match_text }, opts))
+  };
+
+  g.recipe = {
+    list: () => callHost("recipe_list", {}).recipes,
+    get: (name) => callHost("recipe_get", { name: String(name) }),
+    save: (spec) => callHost("recipe_save", spec),
+    delete: (name) => callHost("recipe_delete", { name: String(name) }),
+    run: (name, params = {}) => {
+      const rec = callHost("recipe_get", { name: String(name) });
+      const fn = new Function("params", rec.code);
+      return fn.call(g, params || {});
+    }
   };
 
   g.app = {
@@ -166,7 +188,7 @@ const JS_SDK_PRELUDE: &str = r#"
     ax_tree: (tab_id) => callHost("step", { op: "cdp_ax_tree", tab_id })
   };
 
-  g.desk = { screen: g.screen, win: g.win, uia: g.uia, input: g.input, wait: g.wait, app: g.app, clipboard: g.clipboard, cdp: g.cdp };
+  g.desk = { screen: g.screen, win: g.win, uia: g.uia, input: g.input, wait: g.wait, app: g.app, clipboard: g.clipboard, cdp: g.cdp, recipe: g.recipe };
 
   g.__winagent_run = function(userCode) {
     let val;
@@ -197,8 +219,9 @@ struct ActiveRunState {
 }
 
 struct JsSession {
-    rt: Runtime,
+    // Drop QuickJS context and captured Arc<EngineContext> closures before freeing runtime.
     ctx: Context,
+    rt: Runtime,
     run_state: Arc<Mutex<ActiveRunState>>,
 }
 
@@ -207,24 +230,48 @@ struct ReplJob {
     reply: Sender<Result<ToolExecutionOutput, AgentError>>,
 }
 
+struct ReplWorkerInner {
+    tx: Option<Sender<ReplJob>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ReplWorkerInner {
+    fn drop(&mut self) {
+        let _ = self.tx.take();
+        if let Some(h) = self.handle.take() {
+            if h.thread().id() != std::thread::current().id() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ReplManager {
-    tx: Sender<ReplJob>,
+    inner: Arc<ReplWorkerInner>,
 }
 
 impl ReplManager {
     pub fn start(engine: Arc<EngineContext>) -> Self {
         let (tx, rx) = mpsc::channel::<ReplJob>();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("win-agent-repl".to_string())
             .spawn(move || run_repl_worker(rx, engine))
             .expect("failed to spawn QuickJS-NG REPL worker");
-        Self { tx }
+        Self {
+            inner: Arc::new(ReplWorkerInner {
+                tx: Some(tx),
+                handle: Some(handle),
+            }),
+        }
     }
 
     pub fn execute(&self, req: RunScriptRequest) -> Result<ToolExecutionOutput, AgentError> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
+        self.inner
+            .tx
+            .as_ref()
+            .ok_or_else(|| AgentError::new(ErrorCode::InternalError, "REPL worker channel closed"))?
             .send(ReplJob {
                 req,
                 reply: reply_tx,
@@ -579,6 +626,60 @@ fn dispatch_js_host_call(
                 .capture
                 .sample_rect_stats(RectI32::from_array(arr))
         }
+        "ocr" => {
+            let rect = args_val
+                .get("rect")
+                .and_then(|v| serde_json::from_value::<[i32; 4]>(v.clone()).ok());
+            let scope = args_val
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or(if rect.is_some() { "rect" } else { "active_window" });
+            let hwnd = args_val.get("hwnd").and_then(Value::as_u64);
+            let title_match = args_val.get("title_match").and_then(Value::as_str);
+            engine.ocr_scope(scope, hwnd, title_match, rect).map(|r| json!(r))
+        }
+        "find_text" => {
+            let text = args_val
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let rect = args_val
+                .get("rect")
+                .and_then(|v| serde_json::from_value::<[i32; 4]>(v.clone()).ok());
+            let scope = args_val
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or(if rect.is_some() { "rect" } else { "active_window" });
+            let hwnd = args_val.get("hwnd").and_then(Value::as_u64);
+            let title_match = args_val.get("title_match").and_then(Value::as_str);
+            engine.ocr_scope(scope, hwnd, title_match, rect).map(|r| {
+                if let Some((matched, rc, center)) = crate::ocr::find_best_ocr_match(&r.lines, text) {
+                    json!({ "found": true, "text": matched, "rect": rc, "center": center, "elapsed_ms": r.elapsed_ms })
+                } else {
+                    json!({ "found": false, "query": text, "elapsed_ms": r.elapsed_ms })
+                }
+            })
+        }
+        "recipe_list" => Ok(json!({ "recipes": engine.recipes.list() })),
+        "recipe_get" => {
+            let name = args_val.get("name").and_then(Value::as_str).unwrap_or("");
+            engine.recipes.get(name).map(|r| json!(r))
+        }
+        "recipe_save" => {
+            let name = args_val.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let code = args_val.get("code").and_then(Value::as_str).unwrap_or("").to_string();
+            let description = args_val.get("description").and_then(Value::as_str).unwrap_or("").to_string();
+            let app_hint = args_val.get("app_hint").and_then(Value::as_str).unwrap_or("").to_string();
+            let _ = args_val.get("params_schema");
+            engine
+                .recipes
+                .save(&name, &description, &app_hint, &code)
+                .map(|r| json!(r))
+        }
+        "recipe_delete" => {
+            let name = args_val.get("name").and_then(Value::as_str).unwrap_or("");
+            engine.recipes.delete(name).map(|d| json!({ "deleted": d }))
+        }
         "wait" => serde_json::from_value::<WaitRequest>(args_val)
             .map_err(|e| AgentError::new(ErrorCode::InvalidArgument, format!("wait args: {e}")))
             .and_then(|wreq| engine.handle_wait(&wreq, abort_gen)),
@@ -815,6 +916,7 @@ mod tests {
 
     #[test]
     fn quickjs_repl_persists_session_state_isolates_sandbox_and_interrupts_infinite_loops() {
+        let _test_guard = crate::executor::test_engine_lock();
         let repl = test_repl();
 
         // 1. Expression evaluation + sandbox check (no Node/OS globals)
@@ -864,7 +966,7 @@ mod tests {
         // 4. Verify new fast-path and helper bindings are wired in JS SDK
         let out3 = repl
             .execute(RunScriptRequest {
-                code: "return { hasPixel: typeof screen.pixel === 'function', hasSampleRect: typeof screen.sampleRect === 'function', hasPolyline: typeof input.polyline === 'function', hasBatch: typeof input.batch === 'function', hasSetImage: typeof clipboard.setImage === 'function', hasPasteImage: typeof clipboard.pasteImage === 'function', hasSetText: typeof clipboard.setText === 'function', hasGetText: typeof clipboard.getText === 'function', hasCaretReady: typeof wait.caretReady === 'function', hasTitleChanged: typeof wait.titleChanged === 'function', hasFastMove: typeof globalThis.__winagent_fast_move === 'function' };".to_string(),
+                code: "return { hasPixel: typeof screen.pixel === 'function', hasSampleRect: typeof screen.sampleRect === 'function', hasOcr: typeof screen.ocr === 'function', hasFindText: typeof screen.findText === 'function', hasClickText: typeof screen.clickText === 'function', hasPolyline: typeof input.polyline === 'function', hasBatch: typeof input.batch === 'function', hasSetImage: typeof clipboard.setImage === 'function', hasPasteImage: typeof clipboard.pasteImage === 'function', hasSetText: typeof clipboard.setText === 'function', hasGetText: typeof clipboard.getText === 'function', hasCaretReady: typeof wait.caretReady === 'function', hasTitleChanged: typeof wait.titleChanged === 'function', hasWaitAny: typeof wait.any === 'function', hasOcrText: typeof wait.ocrText === 'function', hasRecipe: typeof recipe.run === 'function', hasFastMove: typeof globalThis.__winagent_fast_move === 'function' };".to_string(),
                 session_id: "s1".to_string(),
                 reset: false,
                 timeout_ms: 2_000,
@@ -875,6 +977,9 @@ mod tests {
         for key in [
             "hasPixel",
             "hasSampleRect",
+            "hasOcr",
+            "hasFindText",
+            "hasClickText",
             "hasPolyline",
             "hasBatch",
             "hasSetImage",
@@ -883,6 +988,9 @@ mod tests {
             "hasGetText",
             "hasCaretReady",
             "hasTitleChanged",
+            "hasWaitAny",
+            "hasOcrText",
+            "hasRecipe",
             "hasFastMove",
         ] {
             assert_eq!(out3.summary_json["result"][key], json!(true), "missing {key}");

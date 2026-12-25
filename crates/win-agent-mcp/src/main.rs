@@ -10,8 +10,9 @@ use std::os::windows::process::CommandExt;
 use std::thread;
 use std::time::{Duration, Instant};
 use win_agent_proto::{
-    ActRequest, AppRequest, ClipboardRequest, IpcRequest, IpcResponse, ObserveRequest,
-    RunScriptRequest, WaitRequest, WindowRequest, read_frame_sync, write_frame_sync,
+    ActGoalRequest, ActRequest, AppRequest, ClipboardRequest, IpcRequest, IpcResponse,
+    ObserveRequest, RecipeRequest, RunScriptRequest, WaitRequest, WindowRequest, read_frame_sync,
+    write_frame_sync,
 };
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -22,12 +23,11 @@ use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SH
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{PCWSTR, PWSTR};
 
-const SERVER_INSTRUCTIONS: &str = "WinAgent high-speed Windows computer-use engine. \
-Prefer `observe` (active_window JPEG with frame_id; `uia=true` defaults to compact tabular `uia_compact` output, pass `uia_format='json'` for nested objects) \
-and collapse multi-step UI sequences into a single `act` batch or stateful `run_script` JS call (`desk` + `cdp` APIs). \
-In `run_script`: `clipboard.set`/`setText`/`get`/`getText`/`pasteImage`, `wait.titleChanged(prevTitle, ms)`, `wait.caretReady(ms)`, `wait.windowOpened(title, ms)`, \
-`screen.pixel(x,y)`/`sampleRect([l,t,r,b])`, `input.click`/`drag`/`polyline`/`type`/`hotkey`/`sleep`. \
-For text/code saves, verify `win.active().title` contains 'Save As' before typing a path, and skip `return_capture` when disk read verifies the output.";
+const SERVER_INSTRUCTIONS: &str = "WinAgent high-speed Windows computer-use engine (9 tools). \
+Prefer `recipe(action='run', ...)` for recurring flows (`window.ensure_ready`, `vscode.new_file_and_save`, `paint.paste_image`), `observe(focus_title=..., uia=true, ocr=true)` for parallel fused snapshots (compact `uia_compact` + offline `Windows.Media.Ocr` `ocr_compact`), \
+`act_goal` (when `GEMINI_API_KEY` or `WIN_AGENT_REFLEX_ENDPOINT` is configured) for fast low-thinking micro-agent loops, and `run_script` for self-checking JS batches. \
+In `run_script`: `screen.ocr()`/`findText()`/`clickText()`, `wait.any([...])`, `wait.titleChanged(prev, ms)`, `wait.caretReady(ms)`, `clipboard.setText`/`pasteImage`, `recipe.run(name, params)`. \
+Skip `return_capture` on intermediate steps when verifying via title, OCR, pixel stats, or disk.";
 
 fn current_user_sid() -> String {
     unsafe {
@@ -249,6 +249,9 @@ fn tool_definitions() -> Value {
                     "uia": { "type": "boolean", "description": "Include fast single-IPC UIA interactive/scrollable controls with live ref_ids (default: false)." },
                     "uia_format": { "type": "string", "enum": ["compact", "json"], "description": "UIA output format when uia=true (default: compact tabular text; pass json for full nested objects)." },
                     "uia_max_elements": { "type": "integer", "description": "Max UIA elements to return (default: 300)." },
+                    "ocr": { "type": "boolean", "description": "Run offline Windows.Media.Ocr in parallel with capture and UIA (default: false)." },
+                    "ocr_format": { "type": "string", "enum": ["compact", "json"], "description": "OCR output format when ocr=true (default: compact)." },
+                    "focus_title": { "type": "string", "description": "Optional window title substring to focus before capturing (fuses focus + observe into 1 call)." },
                     "windows": { "type": "boolean", "description": "Include top-level visible window inventory (default: true)." },
                     "cdp_tabs": { "type": "boolean", "description": "Include open Chrome/Edge CDP tabs when remote debugging is active (default: false)." },
                     "max_edge": { "type": "integer", "description": "Max long-edge pixel size; 0 keeps 1:1 native resolution (default: 1280)." },
@@ -313,6 +316,7 @@ fn tool_definitions() -> Value {
                             "max_wait_ms": { "type": "integer", "description": "Max settle wait in ms (default: 800)." },
                             "uia": { "type": "boolean" },
                             "uia_format": { "type": "string", "enum": ["compact", "json"], "description": "UIA output format when uia=true (default: compact)." },
+                            "ocr": { "type": "boolean", "description": "Run offline Windows.Media.Ocr after the action (default: false)." },
                             "diff_only": { "type": "boolean" },
                             "max_edge": { "type": "integer" },
                             "format": { "type": "string", "enum": ["jpeg", "png"] },
@@ -345,12 +349,14 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "required": ["kind"],
                 "properties": {
-                    "kind": { "type": "string", "enum": ["active_window", "window_opened", "focus_changed", "title_changed", "caret_ready", "screen_changed", "screen_settled", "uia_match", "cdp_selector"] },
+                    "kind": { "type": "string", "enum": ["active_window", "window_opened", "focus_changed", "title_changed", "caret_ready", "ocr_text", "any", "screen_changed", "screen_settled", "uia_match", "cdp_selector"] },
                     "match_text": { "type": "string", "description": "Substring or CSS selector to match." },
                     "window_title": { "type": "string", "description": "Optional window title filter." },
                     "role": { "type": "string", "description": "Optional UIA role filter when kind='uia_match'." },
+                    "rect": { "type": "array", "items": { "type": "integer" }, "description": "Optional [left, top, right, bottom] region for kind='ocr_text'." },
                     "quiet_ms": { "type": "integer", "description": "Stability window for screen_settled (default: 100)." },
-                    "timeout_ms": { "type": "integer", "description": "Timeout in ms (default: 5000)." }
+                    "timeout_ms": { "type": "integer", "description": "Timeout in ms (default: 5000)." },
+                    "any": { "type": "array", "items": { "type": "object" }, "description": "List of wait condition objects to race when kind='any'." }
                 }
             }
         },
@@ -397,6 +403,43 @@ fn tool_definitions() -> Value {
                     "image_base64": { "type": "string", "description": "Base64-encoded PNG (optional data URL prefix) when action='set_image'." }
                 }
             }
+        },
+        {
+            "name": "recipe",
+            "description": "Manage and replay parameterized QuickJS desktop recipes (0 intermediate LLM turns). Built-ins: window.ensure_ready, vscode.new_file_save, paint.paste_image.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "get", "save", "delete", "run"] },
+                    "name": { "type": "string", "description": "Recipe name ([a-zA-Z0-9._-], max 64 chars)." },
+                    "description": { "type": "string" },
+                    "app_hint": { "type": "string" },
+                    "params_schema": { "type": "array", "items": { "type": "string" } },
+                    "code": { "type": "string", "description": "QuickJS body receiving `params` object (when action='save')." },
+                    "params": { "type": "object", "description": "Parameters passed as `params` when action='run'." },
+                    "timeout_ms": { "type": "integer" },
+                    "max_actions": { "type": "integer" },
+                    "return_capture": { "type": "string", "enum": ["none", "active_window", "full", "dirty_crop"] }
+                }
+            }
+        },
+        {
+            "name": "act_goal",
+            "description": "Run a fast embedded reflex micro-agent loop inside win-agentd using WinHTTP/2 (default: gemini-3.5-flash-lite with thinking_level='minimal' via GEMINI_API_KEY, or a local OpenAI-compatible server via WIN_AGENT_REFLEX_ENDPOINT).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["goal"],
+                "properties": {
+                    "goal": { "type": "string", "description": "Concise UI goal to execute." },
+                    "target_window": { "type": "string", "description": "Optional window title substring to focus first." },
+                    "max_steps": { "type": "integer", "description": "Max reflex steps (default: 8, max: 20)." },
+                    "use_vision": { "type": "string", "enum": ["auto", "always", "never"], "description": "Attach compact 720px JPEG (default: auto, text/UIA/OCR first)." },
+                    "model": { "type": "string", "description": "Optional model override." },
+                    "timeout_ms": { "type": "integer", "description": "Total wall-clock timeout in ms (default: 30000)." },
+                    "return_capture": { "type": "string", "enum": ["none", "active_window", "full"] }
+                }
+            }
         }
     ])
 }
@@ -425,6 +468,12 @@ fn parse_tool_call(name: &str, args: Value) -> Result<IpcRequest, String> {
         "clipboard" => serde_json::from_value::<ClipboardRequest>(obj)
             .map(IpcRequest::Clipboard)
             .map_err(|e| format!("Invalid clipboard arguments: {e}")),
+        "recipe" => serde_json::from_value::<RecipeRequest>(obj)
+            .map(IpcRequest::Recipe)
+            .map_err(|e| format!("Invalid recipe arguments: {e}")),
+        "act_goal" => serde_json::from_value::<ActGoalRequest>(obj)
+            .map(IpcRequest::ActGoal)
+            .map_err(|e| format!("Invalid act_goal arguments: {e}")),
         other => Err(format!("Unknown tool: {other}")),
     }
 }

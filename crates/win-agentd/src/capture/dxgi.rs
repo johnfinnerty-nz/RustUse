@@ -35,20 +35,41 @@ struct DxgiReq {
     reply: Sender<Result<(RawBgraFrame, Vec<RectI32>), String>>,
 }
 
+struct DxgiWorkerInner {
+    tx: Option<Sender<DxgiReq>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for DxgiWorkerInner {
+    fn drop(&mut self) {
+        let _ = self.tx.take();
+        if let Some(h) = self.handle.take() {
+            if h.thread().id() != std::thread::current().id() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DxgiCaptureManager {
-    tx: Sender<DxgiReq>,
+    inner: Arc<DxgiWorkerInner>,
 }
 
 impl DxgiCaptureManager {
     pub fn new(idle_release_secs: u64) -> Self {
         let (tx, rx) = mpsc::channel::<DxgiReq>();
         let ttl = Duration::from_secs(idle_release_secs.max(3));
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("win-agent-dxgi-worker".to_string())
             .spawn(move || run_dxgi_worker(rx, ttl))
             .expect("failed to spawn DXGI worker");
-        Self { tx }
+        Self {
+            inner: Arc::new(DxgiWorkerInner {
+                tx: Some(tx),
+                handle: Some(handle),
+            }),
+        }
     }
 
     pub fn capture_monitor(
@@ -57,7 +78,10 @@ impl DxgiCaptureManager {
         virtual_rect: RectI32,
     ) -> Result<(RawBgraFrame, Vec<RectI32>), String> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
+        self.inner
+            .tx
+            .as_ref()
+            .ok_or_else(|| "DXGI worker closed".to_string())?
             .send(DxgiReq {
                 hmonitor,
                 virtual_rect,

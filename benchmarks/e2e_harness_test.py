@@ -181,6 +181,31 @@ def main() -> int:
             f"edit={edit_el['ref_id']}, btn={btn_el['ref_id']}, chk={chk_el['ref_id']})"
         )
 
+        # 2b. Verify offline Windows.Media.Ocr on WinAgent E2E Harness
+        t0 = time.perf_counter()
+        obs_ocr, _, err = client.call_tool(
+            "observe",
+            {
+                "scope": "window",
+                "title_match": "WinAgent E2E Harness",
+                "vision": False,
+                "uia": False,
+                "ocr": True,
+                "windows": False,
+            },
+        )
+        obs_ocr_ms = (time.perf_counter() - t0) * 1000
+        assert not err and obs_ocr.get("ocr_format") == "compact", f"ocr observe failed: {obs_ocr}"
+        ocr_compact = obs_ocr.get("ocr_compact", "")
+        ocr_lc = ocr_compact.lower()
+        assert "submit" in ocr_lc or "turbo" in ocr_lc, (
+            f"Expected OCR to recognize 'Submit' or 'Enable Turbo', got: {ocr_compact!r}"
+        )
+        print(
+            f"[PASS] Offline Windows.Media.Ocr observe: {obs_ocr_ms:.2f} ms "
+            f"(engine={obs_ocr.get('ocr_ms')} ms, lines={obs_ocr.get('ocr_count')})"
+        )
+
         # 3. Single-turn batched `act` (focus + uia_set_value + uia_toggle + uia_invoke + inline settled observe)
         t0 = time.perf_counter()
         act_out, act_imgs, err = client.call_tool(
@@ -247,6 +272,31 @@ def main() -> int:
         )
         print(f"[PASS] wait(title_changed): immediate return (title={tc_out.get('title')!r})")
 
+        # 3d. Verify wait(kind='any') races multiple conditions and returns matched_index
+        t0 = time.perf_counter()
+        any_out, _, err = client.call_tool(
+            "wait",
+            {
+                "kind": "any",
+                "any": [
+                    {"kind": "window_opened", "window_title": "NoSuchWindowTitleXYZ999"},
+                    {"kind": "title_changed", "match_text": "Previous Title That Differs"},
+                ],
+                "timeout_ms": 1500,
+            },
+        )
+        any_ms = (time.perf_counter() - t0) * 1000
+        assert (
+            not err
+            and any_out.get("ok")
+            and any_out.get("matched_index") == 1
+            and any_out.get("matched_kind") == "title_changed"
+        ), f"wait(any) failed: {any_out}"
+        print(
+            f"[PASS] wait(any): {any_ms:.2f} ms "
+            f"(matched_index={any_out['matched_index']}, matched_kind={any_out['matched_kind']})"
+        )
+
         # 4. Single-turn QuickJS-NG `run_script` mutating UIA controls in a loop
         t0 = time.perf_counter()
         script_code = """
@@ -256,6 +306,10 @@ def main() -> int:
             uia.focus(edit.ref_id);
             const caret = wait.caretReady(1500);
             const tc = wait.titleChanged("Different Previous Title", 1000);
+            const raced = wait.any([
+                { kind: "window_opened", window_title: "NoSuchWindowTitleXYZ999" },
+                { kind: "title_changed", match_text: "Different Previous Title" }
+            ], 1000);
             clipboard.setText("alias-check");
             const clipCheck = clipboard.getText();
             for (let i = 0; i < 3; i++) {
@@ -270,10 +324,17 @@ def main() -> int:
                 active.rect.left + 200,
                 active.rect.top + 120
             ]);
+            const ocrRes = screen.ocr();
+            const foundSubmit = screen.findText("Submit");
+            const recipes = recipe.list();
             const refreshed = uia.query({ title_match: "WinAgent E2E Harness" });
             return {
                 caretSource: caret.caret.source,
                 titleChangedOk: Boolean(tc && tc.ok),
+                waitAnyIdx: raced && raced.matched_index,
+                ocrLines: ocrRes && ocrRes.line_count,
+                ocrFoundSubmit: Boolean(foundSubmit && foundSubmit.found),
+                recipeCount: Array.isArray(recipes) ? recipes.length : 0,
                 clipCheck,
                 pxHex: px.hex,
                 sampleWidth: st.width,
@@ -295,11 +356,15 @@ def main() -> int:
         assert repl_out["result"]["btnName"] == "Submit (4)", f"Unexpected btnName: {repl_out}"
         assert repl_out["result"]["editVal"] == "Updated via QuickJS REPL", f"Unexpected editVal: {repl_out}"
         assert repl_out["result"]["titleChangedOk"] is True, f"titleChanged failed: {repl_out}"
+        assert repl_out["result"]["waitAnyIdx"] == 1, f"wait.any failed: {repl_out}"
+        assert repl_out["result"]["ocrLines"] >= 1, f"screen.ocr failed: {repl_out}"
+        assert repl_out["result"]["ocrFoundSubmit"] is True, f"screen.findText('Submit') failed: {repl_out}"
+        assert repl_out["result"]["recipeCount"] >= 3, f"recipe.list failed: {repl_out}"
         assert repl_out["result"]["clipCheck"] == "alias-check", f"clipboard alias failed: {repl_out}"
         assert repl_out["result"]["pxHex"].startswith("#"), f"Unexpected pxHex: {repl_out}"
         assert repl_out["result"]["sampleWidth"] == 180, f"Unexpected sampleWidth: {repl_out}"
         print(
-            f"[PASS] Single-turn QuickJS-NG `run_script` (caretReady + 5 UIA ops + fresh pixel/sampleRect + capture): "
+            f"[PASS] Single-turn QuickJS-NG `run_script` (caretReady + wait.any + ocr + findText + recipe.list + 5 UIA ops + pixel/sampleRect + capture): "
             f"{repl_ms:.2f} ms (result={repl_out['result']})"
         )
 

@@ -4,7 +4,9 @@ use crate::cdp::CdpBridge;
 use crate::clipboard;
 use crate::events::EventBus;
 use crate::input;
+use crate::ocr::{OcrResultPayload, OcrService, find_best_ocr_match};
 use crate::overlay::OverlayController;
+use crate::recipes::RecipeStore;
 use crate::safety::SafetyGuard;
 use crate::uia::{UiaEngine, UiaPatternResult};
 use crate::win_ops;
@@ -24,6 +26,8 @@ pub struct EngineContext {
     pub guard: SafetyGuard,
     pub overlay: OverlayController,
     pub capture: CaptureEngine,
+    pub ocr: OcrService,
+    pub recipes: RecipeStore,
     pub events: EventBus,
     pub apps: AppCatalog,
     pub uia: UiaEngine,
@@ -36,6 +40,8 @@ impl EngineContext {
     pub fn new(guard: SafetyGuard) -> Arc<Self> {
         let overlay = OverlayController::start(guard.clone());
         let capture = CaptureEngine::new(guard.clone());
+        let ocr = OcrService::start();
+        let recipes = RecipeStore::new();
         let events = EventBus::start(guard.clone());
         let apps = AppCatalog::new();
         let uia = UiaEngine::start(guard.clone(), overlay.clone());
@@ -44,6 +50,8 @@ impl EngineContext {
             guard,
             overlay,
             capture,
+            ocr,
+            recipes,
             events,
             apps,
             uia,
@@ -61,10 +69,36 @@ impl EngineContext {
         }
     }
 
+    pub fn ocr_scope(
+        &self,
+        scope: &str,
+        hwnd: Option<u64>,
+        title_match: Option<&str>,
+        rect: Option<[i32; 4]>,
+    ) -> Result<OcrResultPayload, AgentError> {
+        let obs = ObserveRequest {
+            scope: scope.to_string(),
+            hwnd,
+            title_match: title_match.map(str::to_string),
+            rect,
+            vision: false,
+            ocr: true,
+            uia: false,
+            windows: false,
+            ..ObserveRequest::default()
+        };
+        let (raw, _, _) = self.capture.prepare_redacted_raw(&obs)?;
+        self.ocr
+            .recognize_bgra(raw.bgra, raw.width, raw.height, raw.virtual_rect)
+    }
+
     pub fn handle_observe(&self, mut req: ObserveRequest) -> Result<ToolExecutionOutput, AgentError> {
         self.overlay.refresh_if_active();
-        if req.max_edge == 0 && req.zoom_rect.is_none() {
-            // Explicit 0 means native 1:1 resolution; keep 0.
+        if let Some(ref ft) = req.focus_title {
+            if !ft.trim().is_empty() {
+                let win = win_ops::resolve_target_window(None, Some(ft.as_str()), &self.guard)?;
+                win_ops::focus_window(&win, &self.guard)?;
+            }
         }
         if req.quality == 0 {
             req.quality = self.guard.config.default_jpeg_quality;
@@ -81,29 +115,95 @@ impl EngineContext {
         let mut screen_unchanged = false;
         let mut changed_tiles = None;
         let mut dirty_virtual_rect = None;
+        let mut ocr_result: Option<Result<OcrResultPayload, AgentError>> = None;
+        let mut uia_elements: Option<Result<Vec<win_agent_proto::UiaElementInfo>, AgentError>> = None;
 
-        if req.vision {
-            let cap = self.capture.capture_for_observe(&req)?;
+        let raw_opt = if req.vision || req.ocr {
+            Some(self.capture.prepare_redacted_raw(&req)?)
+        } else {
+            None
+        };
+
+        let predicted_frame_meta = raw_opt
+            .as_ref()
+            .filter(|_| req.vision)
+            .map(|(raw, dpi, _)| CaptureEngine::predicted_image_frame_meta(raw, *dpi, &req));
+
+        let (uia_hwnd, uia_title) = match req.scope.as_str() {
+            "window" => (req.hwnd, req.title_match.as_deref()),
+            _ => (active_win.as_ref().map(|w| w.hwnd), None),
+        };
+
+        // Run JPEG encode, WinRT OCR, and single-IPC UIA discovery concurrently.
+        let mut encode_res = None;
+        std::thread::scope(|scope| {
+            let enc_handle = if req.vision {
+                let (raw, dpi, pre_redacted) = raw_opt.as_ref().unwrap();
+                let raw_clone = crate::capture::gdi::RawBgraFrame {
+                    bgra: Arc::clone(&raw.bgra),
+                    width: raw.width,
+                    height: raw.height,
+                    virtual_rect: raw.virtual_rect,
+                    backend: raw.backend,
+                };
+                let d = *dpi;
+                let pr = *pre_redacted;
+                let cap = &self.capture;
+                let req_ref = &req;
+                Some(scope.spawn(move || cap.encode_raw_for_observe(raw_clone, d, pr, req_ref)))
+            } else {
+                None
+            };
+
+            let ocr_handle = if req.ocr {
+                let (raw, _, _) = raw_opt.as_ref().unwrap();
+                let bgra = Arc::clone(&raw.bgra);
+                let w = raw.width;
+                let h = raw.height;
+                let vr = raw.virtual_rect;
+                let ocr = &self.ocr;
+                Some(scope.spawn(move || ocr.recognize_bgra(bgra, w, h, vr)))
+            } else {
+                None
+            };
+
+            let uia_handle = if req.uia {
+                let uia = &self.uia;
+                let max_els = req.uia_max_elements;
+                let fm = predicted_frame_meta.clone();
+                Some(scope.spawn(move || uia.query_target(uia_hwnd, uia_title, max_els, fm)))
+            } else {
+                None
+            };
+
+            if let Some(h) = enc_handle {
+                encode_res = Some(h.join().unwrap_or_else(|_| {
+                    Err(AgentError::new(ErrorCode::InternalError, "encode worker panicked"))
+                }));
+            }
+            if let Some(h) = ocr_handle {
+                ocr_result = Some(h.join().unwrap_or_else(|_| {
+                    Err(AgentError::new(ErrorCode::InternalError, "OCR worker panicked"))
+                }));
+            }
+            if let Some(h) = uia_handle {
+                uia_elements = Some(h.join().unwrap_or_else(|_| {
+                    Err(AgentError::new(ErrorCode::InternalError, "UIA worker panicked"))
+                }));
+            }
+        });
+
+        if let Some(res) = encode_res {
+            let cap = res?;
             screen_unchanged = cap.screen_unchanged;
             changed_tiles = cap.changed_tiles;
             dirty_virtual_rect = cap.dirty_virtual_rect;
             image_payload = cap.image;
         }
 
-        let uia_elements = if req.uia {
-            let frame_meta = image_payload.as_ref().map(|img| img.frame.clone());
-            let (target_hwnd, target_title) = match req.scope.as_str() {
-                "window" => (req.hwnd, req.title_match.as_deref()),
-                _ => (active_win.as_ref().map(|w| w.hwnd), None),
-            };
-            Some(self.uia.query_target(
-                target_hwnd,
-                target_title,
-                req.uia_max_elements,
-                frame_meta,
-            )?)
-        } else {
-            None
+        let uia_elements = match uia_elements {
+            Some(r) => Some(r?),
+            None => None,
         };
 
         let cdp_tabs = if req.cdp_tabs {
@@ -149,6 +249,28 @@ impl EngineContext {
                 summary["uia_format"] = json!("compact");
                 summary["uia_schema"] = json!(win_agent_proto::UIA_COMPACT_SCHEMA);
                 summary["uia_compact"] = json!(win_agent_proto::format_uia_compact(&uia_els));
+            }
+        }
+        if let Some(ocr_res) = ocr_result {
+            match ocr_res {
+                Ok(ocr_data) => {
+                    summary["ocr_count"] = json!(ocr_data.line_count);
+                    summary["ocr_ms"] = json!(ocr_data.elapsed_ms);
+                    if req.ocr_format.eq_ignore_ascii_case("json") {
+                        summary["ocr_format"] = json!("json");
+                        summary["ocr_lines"] = json!(ocr_data.lines);
+                        summary["ocr_text"] = json!(ocr_data.text);
+                    } else {
+                        summary["ocr_format"] = json!("compact");
+                        summary["ocr_compact"] = json!(ocr_data.compact);
+                    }
+                }
+                Err(e) => {
+                    if !req.vision && !req.uia {
+                        return Err(e);
+                    }
+                    summary["ocr_error"] = json!(e.message);
+                }
             }
         }
         if let Some(cdp_val) = cdp_tabs {
@@ -447,6 +569,298 @@ impl EngineContext {
                     });
                 }
             }
+            "ocr_text" => {
+                let needle = req.match_text.as_deref().ok_or_else(|| {
+                    AgentError::new(
+                        ErrorCode::InvalidArgument,
+                        "match_text is required for kind='ocr_text'",
+                    )
+                })?;
+                let scope = if req.rect.is_some() { "rect" } else { "active_window" };
+                let deadline = Instant::now() + timeout;
+                loop {
+                    self.guard.check_not_aborted(abort_gen)?;
+                    if let Ok(ocr_res) = self.ocr_scope(scope, None, req.window_title.as_deref(), req.rect) {
+                        if let Some((text, rect, center)) = find_best_ocr_match(&ocr_res.lines, needle) {
+                            return Ok(json!({
+                                "ok": true,
+                                "kind": "ocr_text",
+                                "waited_ms": started.elapsed().as_millis() as u64,
+                                "text": text,
+                                "rect": rect,
+                                "center": center
+                            }));
+                        }
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(AgentError::new(
+                            ErrorCode::Timeout,
+                            format!("Timed out after {timeout_ms} ms waiting for OCR text '{needle}'"),
+                        ));
+                    }
+                    let seq = self.events.current_seq();
+                    let rem = (deadline - now).min(Duration::from_millis(85));
+                    let _ = self.events.wait_any_change(seq, rem, abort_gen)?;
+                }
+            }
+            "any" => {
+                if req.any.is_empty() {
+                    return Err(AgentError::new(
+                        ErrorCode::InvalidArgument,
+                        "any array must contain at least one wait condition for kind='any'",
+                    ));
+                }
+                let seq_start = self.events.current_seq();
+                let need_screen_sig = req.any.iter().any(|c| c.kind == "screen_changed");
+                let baseline_sig = if need_screen_sig {
+                    self.capture.fast_sig_for_scope("active_window")
+                } else {
+                    None
+                };
+                let deadline = Instant::now() + timeout;
+                let mut last_uia_check = Instant::now() - Duration::from_secs(1);
+                let mut last_ocr_check = Instant::now() - Duration::from_secs(1);
+                let mut last_sig_check = Instant::now() - Duration::from_secs(1);
+
+                loop {
+                    self.guard.check_not_aborted(abort_gen)?;
+                    let now = Instant::now();
+
+                    for (idx, br) in req.any.iter().enumerate() {
+                        match br.kind.as_str() {
+                            "active_window" => {
+                                let needle = br
+                                    .window_title
+                                    .as_deref()
+                                    .or(br.match_text.as_deref())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                if !needle.is_empty() {
+                                    if let Some(cur) = win_ops::active_window_info(&self.guard) {
+                                        if cur.title.to_ascii_lowercase().contains(&needle)
+                                            || cur.process_name.to_ascii_lowercase().contains(&needle)
+                                        {
+                                            return Ok(json!({
+                                                "ok": true,
+                                                "kind": "any",
+                                                "matched_index": idx,
+                                                "matched_kind": "active_window",
+                                                "waited_ms": started.elapsed().as_millis() as u64,
+                                                "match": cur
+                                            }));
+                                        }
+                                    }
+                                    if let Some(ev) = self.events.find_recent_since(seq_start, |e| {
+                                        matches!(e.kind, "foreground" | "title_changed" | "window_shown")
+                                            && (e.title.to_ascii_lowercase().contains(&needle)
+                                                || e.process_name.to_ascii_lowercase().contains(&needle))
+                                    }) {
+                                        return Ok(json!({
+                                            "ok": true,
+                                            "kind": "any",
+                                            "matched_index": idx,
+                                            "matched_kind": "active_window",
+                                            "waited_ms": started.elapsed().as_millis() as u64,
+                                            "match": ev
+                                        }));
+                                    }
+                                }
+                            }
+                            "window_opened" => {
+                                let needle = br
+                                    .window_title
+                                    .as_deref()
+                                    .or(br.match_text.as_deref())
+                                    .map(str::to_ascii_lowercase);
+                                if let Some(ref n) = needle {
+                                    if let Some(existing) = win_ops::list_top_level_windows(&self.guard)
+                                        .into_iter()
+                                        .find(|w| {
+                                            w.title.to_ascii_lowercase().contains(n)
+                                                || w.process_name.to_ascii_lowercase().contains(n)
+                                        })
+                                    {
+                                        return Ok(json!({
+                                            "ok": true,
+                                            "kind": "any",
+                                            "matched_index": idx,
+                                            "matched_kind": "window_opened",
+                                            "waited_ms": started.elapsed().as_millis() as u64,
+                                            "match": existing
+                                        }));
+                                    }
+                                }
+                                if let Some(ev) = self.events.find_recent_since(seq_start, |e| {
+                                    matches!(e.kind, "window_shown" | "foreground" | "title_changed")
+                                        && !e.title.trim().is_empty()
+                                        && needle
+                                            .as_deref()
+                                            .map(|n| {
+                                                e.title.to_ascii_lowercase().contains(n)
+                                                    || e.process_name.to_ascii_lowercase().contains(n)
+                                            })
+                                            .unwrap_or(true)
+                                }) {
+                                    return Ok(json!({
+                                        "ok": true,
+                                        "kind": "any",
+                                        "matched_index": idx,
+                                        "matched_kind": "window_opened",
+                                        "waited_ms": started.elapsed().as_millis() as u64,
+                                        "match": ev
+                                    }));
+                                }
+                            }
+                            "title_changed" => {
+                                let prev_lc = br
+                                    .match_text
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_ascii_lowercase);
+                                if let Some(ref prev) = prev_lc {
+                                    if let Some(cur) = win_ops::active_window_info(&self.guard) {
+                                        let cur_lc = cur.title.trim().to_ascii_lowercase();
+                                        if !cur_lc.is_empty() && cur_lc != *prev {
+                                            return Ok(json!({
+                                                "ok": true,
+                                                "kind": "any",
+                                                "matched_index": idx,
+                                                "matched_kind": "title_changed",
+                                                "waited_ms": started.elapsed().as_millis() as u64,
+                                                "title": cur.title,
+                                                "match": cur
+                                            }));
+                                        }
+                                    }
+                                }
+                                if let Some(ev) = self.events.find_recent_since(seq_start, |e| {
+                                    matches!(e.kind, "title_changed" | "foreground" | "window_shown")
+                                        && !e.title.trim().is_empty()
+                                        && prev_lc
+                                            .as_deref()
+                                            .map(|p| e.title.trim().to_ascii_lowercase() != p)
+                                            .unwrap_or(true)
+                                }) {
+                                    return Ok(json!({
+                                        "ok": true,
+                                        "kind": "any",
+                                        "matched_index": idx,
+                                        "matched_kind": "title_changed",
+                                        "waited_ms": started.elapsed().as_millis() as u64,
+                                        "title": ev.title,
+                                        "match": ev
+                                    }));
+                                }
+                            }
+                            "focus_changed" => {
+                                if let Some(ev) = self.events.find_recent_since(seq_start, |e| {
+                                    matches!(e.kind, "focus_changed" | "foreground")
+                                }) {
+                                    return Ok(json!({
+                                        "ok": true,
+                                        "kind": "any",
+                                        "matched_index": idx,
+                                        "matched_kind": "focus_changed",
+                                        "waited_ms": started.elapsed().as_millis() as u64,
+                                        "match": ev
+                                    }));
+                                }
+                            }
+                            "caret_ready" => {
+                                if let Some(detail) = win_ops::foreground_has_win32_caret() {
+                                    let source = detail.get("source").cloned().unwrap_or(Value::Null);
+                                    return Ok(json!({
+                                        "ok": true,
+                                        "kind": "any",
+                                        "matched_index": idx,
+                                        "matched_kind": "caret_ready",
+                                        "source": source,
+                                        "waited_ms": started.elapsed().as_millis() as u64,
+                                        "match": detail
+                                    }));
+                                }
+                                if let Ok(Some(detail)) = self.uia.focused_is_text_input() {
+                                    let source = detail.get("source").cloned().unwrap_or(Value::Null);
+                                    return Ok(json!({
+                                        "ok": true,
+                                        "kind": "any",
+                                        "matched_index": idx,
+                                        "matched_kind": "caret_ready",
+                                        "source": source,
+                                        "waited_ms": started.elapsed().as_millis() as u64,
+                                        "match": detail
+                                    }));
+                                }
+                            }
+                            "uia_match" if last_uia_check.elapsed() >= Duration::from_millis(60) => {
+                                last_uia_check = now;
+                                if let Ok(Some(found)) = self.uia.find_matching_element(
+                                    br.window_title.as_deref(),
+                                    br.match_text.clone(),
+                                    br.role.clone(),
+                                ) {
+                                    return Ok(json!({
+                                        "ok": true,
+                                        "kind": "any",
+                                        "matched_index": idx,
+                                        "matched_kind": "uia_match",
+                                        "waited_ms": started.elapsed().as_millis() as u64,
+                                        "match": found
+                                    }));
+                                }
+                            }
+                            "ocr_text" if last_ocr_check.elapsed() >= Duration::from_millis(100) => {
+                                last_ocr_check = now;
+                                if let Some(ref needle) = br.match_text {
+                                    let scope = if br.rect.is_some() { "rect" } else { "active_window" };
+                                    if let Ok(ocr_res) = self.ocr_scope(scope, None, br.window_title.as_deref(), br.rect) {
+                                        if let Some((text, rect, center)) = find_best_ocr_match(&ocr_res.lines, needle) {
+                                            return Ok(json!({
+                                                "ok": true,
+                                                "kind": "any",
+                                                "matched_index": idx,
+                                                "matched_kind": "ocr_text",
+                                                "waited_ms": started.elapsed().as_millis() as u64,
+                                                "match": { "text": text, "rect": rect, "center": center }
+                                            }));
+                                        }
+                                    }
+                                }
+                            }
+                            "screen_changed" if last_sig_check.elapsed() >= Duration::from_millis(40) => {
+                                last_sig_check = now;
+                                if let (Some(base), Some(cur)) =
+                                    (baseline_sig, self.capture.fast_sig_for_scope("active_window"))
+                                {
+                                    if cur != base {
+                                        return Ok(json!({
+                                            "ok": true,
+                                            "kind": "any",
+                                            "matched_index": idx,
+                                            "matched_kind": "screen_changed",
+                                            "waited_ms": started.elapsed().as_millis() as u64,
+                                            "match": { "changed": true }
+                                        }));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if Instant::now() >= deadline {
+                        return Err(AgentError::new(
+                            ErrorCode::Timeout,
+                            format!("wait(kind='any') timed out after {timeout_ms} ms"),
+                        ));
+                    }
+                    let seq_cur = self.events.current_seq();
+                    let rem = (deadline - Instant::now()).min(Duration::from_millis(25));
+                    let _ = self.events.wait_any_change(seq_cur, rem, abort_gen)?;
+                }
+            }
             "cdp_selector" => {
                 let sel = req.match_text.as_deref().ok_or_else(|| {
                     AgentError::new(
@@ -654,8 +1068,10 @@ impl EngineContext {
                     match_text: step.text.clone(),
                     window_title: step.title_match.clone(),
                     role: None,
+                    rect: None,
                     quiet_ms: step.quiet_ms.unwrap_or(100),
                     timeout_ms: step.timeout_ms.unwrap_or(5_000),
+                    any: Vec::new(),
                 };
                 self.handle_wait(&wreq, abort_gen)
             }
@@ -857,6 +1273,7 @@ impl EngineContext {
                     vision: true,
                     uia: after.uia,
                     uia_format: after.uia_format.unwrap_or_else(|| "compact".to_string()),
+                    ocr: after.ocr,
                     windows: false,
                     max_edge: after.max_edge.unwrap_or(self.guard.config.default_max_edge),
                     format: after.format.unwrap_or_else(|| "jpeg".to_string()),
@@ -930,4 +1347,12 @@ impl EngineContext {
             image: None,
         })
     }
+}
+
+#[cfg(test)]
+pub fn test_engine_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }

@@ -9,7 +9,10 @@ mod events;
 mod executor;
 mod input;
 mod ipc;
+mod ocr;
 mod overlay;
+mod recipes;
+mod reflex;
 mod repl;
 mod safety;
 mod timing;
@@ -135,6 +138,7 @@ fn main() {
     let engine = EngineContext::new(guard.clone());
     engine.capture.warmup();
     engine.apps.warmup();
+    engine.ocr.warmup();
     let repl = ReplManager::start(Arc::clone(&engine));
 
     let eng_for_disp = Arc::clone(&engine);
@@ -166,6 +170,8 @@ fn main() {
             IpcRequest::Window(w) => eng_for_disp.handle_window(&w),
             IpcRequest::App(a) => eng_for_disp.handle_app(&a),
             IpcRequest::Clipboard(c) => eng_for_disp.handle_clipboard(&c),
+            IpcRequest::Recipe(r) => recipes::handle_recipe_request(&eng_for_disp, &repl, r),
+            IpcRequest::ActGoal(g) => reflex::handle_act_goal(&eng_for_disp, &repl, g),
         }
     });
 
