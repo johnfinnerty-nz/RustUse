@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you reference RustUse, please cite it using this metadata."
+title: "RustUse"
+authors:
+  - family-names: "Finnerty"
+    given-names: "John"
+version: "0.1.0"
+date-released: "2026-12-26"
+license: "MIT"
+url: "https://finnerty.me/projects/rustuse.html"
+repository-code: "https://github.com/johnfinnerty-nz/RustUse"
+abstract: "Native Windows 11 computer-use daemon (win-agentd.exe) and MCP stdio proxy (win-agent-mcp.exe) written in Rust with Direct3D11CaptureFramePool, UI Automation, offline Windows.Media.Ocr and QuickJS-NG."
+keywords:
+  - rust
+  - windows
+  - mcp
+  - computer-use
+  - ui-automation
+  - quickjs
