@@ -4,7 +4,7 @@ title: "RustUse"
 authors:
   - family-names: "Finnerty"
     given-names: "John"
-version: "0.1.0"
+version: "0.1.1"
 date-released: "2026-12-26"
 license: "MIT"
 url: "https://finnerty.me/projects/rustuse.html"
