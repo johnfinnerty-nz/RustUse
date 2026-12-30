@@ -4,7 +4,9 @@ High-speed native Windows 11 computer-use daemon (`win-agentd.exe`) and thin MCP
 
 Created by John Finnerty (MIT License). Project notes and architecture diagram: [finnerty.me/projects/rustuse.html](https://finnerty.me/projects/rustuse.html).
 
-Status: active development prototype (`v0.1.0`, unsigned Windows x64 binaries).
+RustUse is a development prototype. The [Windows x64 release](https://github.com/johnfinnerty-nz/RustUse/releases/tag/v0.1.1) includes an unsigned build and a SHA-256 checksum for the ZIP.
+
+If you already have v0.1.0, you have the same three executables. [Version 0.1.1](https://github.com/johnfinnerty-nz/RustUse/compare/v0.1.0...v0.1.1) updated the citation metadata for the [Zenodo archive](https://doi.org/10.5281/zenodo.25650824). The ZIP checksums differ because the citation and its checksum changed.
 
 ## Naming Note
 
